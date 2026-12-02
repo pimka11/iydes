@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { Maximize2 } from 'lucide-react';
 import { BRIDGE_Z, riverCenterX } from '../terrain';
 import { MinimapEntity, SeasonId, TrailCellPoint } from '../types';
 
@@ -238,13 +239,16 @@ const MinimapInner: React.FC<MinimapProps> = ({
       type="button"
       onMouseDown={(e) => e.preventDefault()}
       onClick={onClickMap}
-      title="Мінікарта долини (натисніть для квестів)"
-      className="group flex flex-col items-center gap-0.5 sm:gap-1 rounded-xl sm:rounded-2xl border border-slate-200/80 dark:border-white/15 bg-white/85 dark:bg-slate-950/88 p-0.5 sm:p-1.5 shadow-lg backdrop-blur-md"
+      title="Розгорнути карту світу (~ / `)"
+      className="group relative flex flex-col items-center gap-0.5 sm:gap-1 rounded-xl sm:rounded-2xl border border-slate-200/80 dark:border-white/15 bg-white/85 dark:bg-slate-950/88 p-0.5 sm:p-1.5 shadow-lg backdrop-blur-md transition-transform hover:scale-[1.03]"
     >
       <div className="relative h-11 w-11 sm:h-28 sm:w-28">
         <canvas ref={canvasRef} className="h-full w-full rounded-full" />
         <span className="pointer-events-none absolute top-0.5 left-1/2 -translate-x-1/2 text-[6px] sm:text-[8px] font-bold text-slate-200">
           Пн
+        </span>
+        <span className="pointer-events-none absolute right-0.5 bottom-0.5 flex h-4 w-4 sm:h-5 sm:w-5 items-center justify-center rounded-full border border-white/25 bg-slate-900/80 text-emerald-300 shadow-sm transition-colors group-hover:bg-emerald-500 group-hover:text-slate-950">
+          <Maximize2 className="h-2.5 w-2.5" />
         </span>
       </div>
       <span className="max-w-12 sm:max-w-28 truncate text-[7px] sm:text-[9px] leading-tight font-semibold text-slate-700 dark:text-slate-300 group-hover:text-slate-950 dark:group-hover:text-white">

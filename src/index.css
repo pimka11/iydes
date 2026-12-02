@@ -10,6 +10,7 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
+    overscroll-behavior: none;
     font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
   }
 

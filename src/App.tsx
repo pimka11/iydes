@@ -9,6 +9,7 @@ import { GraphicsSettingsModal } from './game/components/GraphicsSettingsModal';
 import { InventoryCraftModal, ModalTab } from './game/components/InventoryCraftModal';
 import { OfflineIndicator } from './game/components/OfflineIndicator';
 import { PhpMyAdminModal } from './game/components/PhpMyAdminModal';
+import { WorldMapModal } from './game/components/WorldMapModal';
 import { soundEngine } from './game/audio';
 import { CLIENT_APP_VERSION } from './version';
 import {
@@ -35,7 +36,7 @@ import {
   WeaponId,
 } from './game/types';
 import { CAVE_SITES } from './game/terrain';
-import { getUiStrings } from './game/i18n';
+import { getUiStrings, translateZoneName } from './game/i18n';
 import { BlocklandWorld } from './game/world';
 
 const INITIAL_HUD: GameHudState = {
@@ -48,8 +49,8 @@ const INITIAL_HUD: GameHudState = {
   maxStamina: 100,
   xp: 0,
   xpToNext: 100,
-  level: 1,
-  coins: 25,
+  level: 0,
+  coins: 0,
   kills: 0,
   wave: 1,
   activeMobs: 0,
@@ -79,6 +80,7 @@ const INITIAL_HUD: GameHudState = {
   },
   season: 'summer',
   seasonRemainingSec: SEASON_DURATION_SEC,
+  isNight: false,
   weather: 'clear',
   zoneName: 'Сонячна Галявина',
   biomeId: 'meadow',
@@ -97,6 +99,8 @@ const INITIAL_HUD: GameHudState = {
   nearResourceLabel: null,
   nearVillager: false,
   inWater: false,
+  mounted: false,
+  nearHorse: false,
   pointerLocked: false,
   autoFollowCam: false,
   dofEnabled: false,
@@ -151,6 +155,7 @@ const INITIAL_HUD: GameHudState = {
   nearTreeHpRatio: null,
   nearMineTargetLabel: null,
   nearMineHpRatio: null,
+  nearTrailCount: 0,
   canBuildHere: false,
   builtCount: 0,
   onlineConnected: false,
@@ -187,6 +192,7 @@ export default function App() {
   const [graphicsOpen, setGraphicsOpen] = useState(false);
   const [sqlAdminOpen, setSqlAdminOpen] = useState(false);
   const [onlineOpen, setOnlineOpen] = useState(false);
+  const [worldMapOpen, setWorldMapOpen] = useState(false);
 
   const themeRef = useRef(theme);
   const graphicsRef = useRef(graphicsSettings);
@@ -204,9 +210,10 @@ export default function App() {
         installModalOpen ||
         graphicsOpen ||
         sqlAdminOpen ||
-        onlineOpen,
+        onlineOpen ||
+        worldMapOpen,
     );
-  }, [inventoryTab, helpOpen, installModalOpen, graphicsOpen, sqlAdminOpen, onlineOpen]);
+  }, [inventoryTab, helpOpen, installModalOpen, graphicsOpen, sqlAdminOpen, onlineOpen, worldMapOpen]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -253,6 +260,13 @@ export default function App() {
           soundEngine.playInventoryToggle(next !== null);
           return next;
         });
+      } else if (e.code === 'Backquote') {
+        soundEngine.unlock();
+        setWorldMapOpen((prev) => {
+          const next = !prev;
+          soundEngine.playInventoryToggle(next);
+          return next;
+        });
       } else if (e.code === 'Escape') {
         setInventoryTab((prev) => {
           if (prev !== null) soundEngine.playInventoryToggle(false);
@@ -261,6 +275,7 @@ export default function App() {
         setGraphicsOpen(false);
         setSqlAdminOpen(false);
         setOnlineOpen(false);
+        setWorldMapOpen(false);
       }
     };
     window.addEventListener('keydown', handleGlobalKey);
@@ -429,6 +444,11 @@ export default function App() {
         onCycleCameraView={() => worldRef.current?.cycleCameraView()}
         inventoryTab={inventoryTab}
         onOpenInventory={toggleOrOpenTab}
+        onOpenWorldMap={() => {
+          soundEngine.unlock();
+          soundEngine.playInventoryToggle(true);
+          setWorldMapOpen(true);
+        }}
         onHelpOpenChange={setHelpOpen}
         onInstallModalChange={setInstallModalOpen}
         onUseConsumable={(id: ConsumableId) => worldRef.current?.useConsumable(id)}
@@ -436,6 +456,7 @@ export default function App() {
         onSetBlocking={(active: boolean) => worldRef.current?.setBlocking(active)}
         onCycleSeason={() => worldRef.current?.cycleSeason()}
         onCycleWeather={() => worldRef.current?.cycleWeather()}
+        onToggleDayNight={() => worldRef.current?.toggleDayNight()}
         onStart={() => worldRef.current?.startGame()}
         onRespawn={() => worldRef.current?.respawnPlayer()}
         onSelectWeapon={(id: WeaponId) => worldRef.current?.setWeapon(id)}
@@ -459,6 +480,7 @@ export default function App() {
         onTeleportCabin={() => worldRef.current?.teleportToCabin()}
         onTeleportRiver={() => worldRef.current?.teleportToRiver()}
         onInteract={() => worldRef.current?.interactNearby()}
+        onToggleMount={() => worldRef.current?.toggleMountHorse()}
         onPressSpawnThrone={() => worldRef.current?.pressSpawnThroneButton()}
         onAttack={() => worldRef.current?.triggerAttack()}
         onJump={() => worldRef.current?.jump()}
@@ -514,6 +536,20 @@ export default function App() {
         language={graphicsSettings.language}
         onClose={() => setSqlAdminOpen(false)}
         onDatabaseMutated={handleDatabaseMutated}
+      />
+
+      <WorldMapModal
+        open={worldMapOpen}
+        onClose={() => setWorldMapOpen(false)}
+        onOpenQuests={() => toggleOrOpenTab('quests')}
+        playerX={hud.playerX}
+        playerZ={hud.playerZ}
+        playerYaw={hud.playerYaw}
+        season={hud.season}
+        zoneName={translateZoneName(hud.zoneName, graphicsSettings.language)}
+        entities={hud.minimapEntities}
+        trailCells={hud.trailCells}
+        language={graphicsSettings.language}
       />
 
       <OfflineIndicator language={graphicsSettings.language} />

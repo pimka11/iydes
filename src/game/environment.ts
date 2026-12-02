@@ -4,6 +4,7 @@ import { buildSignpost } from './models';
 import {
   biomeAt,
   BRIDGE_Z,
+  CAVE_PORTAL_Z,
   CAVE_SITES,
   caveFloorYAt,
   FINAL_ARENA_RADIUS,
@@ -43,6 +44,13 @@ export interface BuildExclusionZone {
   rotY: number;
 }
 
+export interface EnvironmentCelestialState {
+  moonDir?: THREE.Vector3;
+  daylight?: number;
+  isUnderground?: boolean;
+  snap?: boolean;
+}
+
 export interface WorldEnvironment {
   group: THREE.Group;
   colliders: ObstacleCollider[];
@@ -51,6 +59,8 @@ export interface WorldEnvironment {
   updateTrailOverlay: (cells: TrailCellPoint[]) => void;
   warmAround: (x: number, z: number) => void;
   update: (elapsed: number, dt: number) => void;
+  spawnWaterTrace: (x: number, y: number, z: number, scale?: number) => void;
+  isPuddleAt: (x: number, z: number) => boolean;
   setEnvironmentState: (
     season: SeasonId,
     weather: WeatherId,
@@ -58,6 +68,7 @@ export interface WorldEnvironment {
     sunDir: THREE.Vector3,
     dt: number,
     elapsed: number,
+    celestial?: EnvironmentCelestialState,
   ) => void;
   findTreeInFront: (
     px: number,
@@ -116,6 +127,8 @@ export interface EnvironmentBuildOptions {
   initialX?: number;
   initialZ?: number;
   initialChoppedTrees?: string[];
+  initialPreset?: GraphicsPreset;
+  initialGrassDensity?: number;
 }
 
 const CHUNK_SIZE = 96;
@@ -133,45 +146,79 @@ function seededRandom(seed: number): () => number {
 
 function buildMultiBladeTuftGeometry(): THREE.BufferGeometry {
   const blades: THREE.BufferGeometry[] = [];
-  const bladeCount = 11;
+  const bladeCount = 9;
 
   for (let i = 0; i < bladeCount; i++) {
     const g = new THREE.BufferGeometry();
     const ringFrac = i / bladeCount;
-    const rad = i < 3 ? 0.11 : 0.21 + ((i * 37) % 10) * 0.055;
+    const rad = i < 2 ? 0.08 : 0.18 + ((i * 37) % 10) * 0.05;
     const theta = i * 2.39996; // Golden-angle spiral distribution across clump
     const ox = Math.cos(theta) * rad;
     const oz = Math.sin(theta) * rad;
 
-    const h = 0.34 + ((i * 19) % 7) * 0.058 + (1 - ringFrac * 0.25) * 0.06;
-    const wBase = 0.06 + (i % 3) * 0.01;
-    const wMid = wBase * 0.56;
-    const lean1 = 0.045 + (i % 3) * 0.015;
-    const lean2 = 0.13 + (i % 4) * 0.032;
+    const h = 0.34 + ((i * 19) % 7) * 0.056 + (1 - ringFrac * 0.25) * 0.07;
+    const wBase = 0.095 + (i % 3) * 0.014;
+    const sideSkew = ((i % 5) - 2) * 0.028;
+    const leanTip = 0.14 + (i % 4) * 0.036;
 
+    // 1 tapered triangle per blade = 9 tris/tuft (vs 21 tris before) -> >2x denser grass at LOWER GPU cost
     const verts = new Float32Array([
       -wBase, 0, 0,
       wBase, 0, 0,
-      -wMid, h * 0.54, lean1,
-      wMid, h * 0.54, lean1,
-      0, h, lean2,
+      sideSkew, h, leanTip,
     ]);
     const cols = new Float32Array([
-      0.11, 0.24, 0.07,
-      0.11, 0.24, 0.07,
-      0.26, 0.46, 0.13,
-      0.26, 0.46, 0.13,
-      0.52, 0.78, 0.22,
+      0.045, 0.042, 0.025,
+      0.045, 0.042, 0.025,
+      0.34, 0.45, 0.16,
     ]);
     g.setAttribute('position', new THREE.BufferAttribute(verts, 3));
     g.setAttribute('color', new THREE.BufferAttribute(cols, 3));
-    g.setIndex([0, 1, 2, 1, 3, 2, 2, 3, 4]);
-    g.rotateY(theta + ((i % 5) - 2) * 0.28);
+    g.setIndex([0, 1, 2]);
+    g.rotateY(theta + ((i % 5) - 2) * 0.32);
     g.translate(ox, 0, oz);
     g.computeVertexNormals();
     blades.push(g);
   }
 
+  const merged = mergeGeometries(blades, false);
+  blades.forEach((b) => b.dispose());
+  return merged;
+}
+
+function buildFarGrassTuftGeometry(): THREE.BufferGeometry {
+  const blades: THREE.BufferGeometry[] = [];
+  const count = 5;
+  for (let i = 0; i < count; i++) {
+    const g = new THREE.BufferGeometry();
+    const theta = (i / count) * Math.PI * 2 + (i % 2) * 0.24;
+    const rad = i === 0 ? 0.04 : 0.24 + (i % 2) * 0.14;
+    const ox = Math.cos(theta) * rad;
+    const oz = Math.sin(theta) * rad;
+
+    const h = 0.44 + ((i * 17) % 5) * 0.065;
+    const wBase = 0.2 + (i % 3) * 0.032;
+    const sideSkew = ((i % 3) - 1) * 0.05;
+    const leanTip = 0.18 + (i % 3) * 0.045;
+
+    const verts = new Float32Array([
+      -wBase, 0, 0,
+      wBase, 0, 0,
+      sideSkew, h, leanTip,
+    ]);
+    const cols = new Float32Array([
+      0.042, 0.04, 0.024,
+      0.042, 0.04, 0.024,
+      0.32, 0.43, 0.15,
+    ]);
+    g.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+    g.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+    g.setIndex([0, 1, 2]);
+    g.rotateY(theta + ((i % 3) - 1) * 0.25);
+    g.translate(ox, 0, oz);
+    g.computeVertexNormals();
+    blades.push(g);
+  }
   const merged = mergeGeometries(blades, false);
   blades.forEach((b) => b.dispose());
   return merged;
@@ -214,7 +261,7 @@ function buildRealisticTreeGeometries(): {
   const woodParts: THREE.BufferGeometry[] = [];
 
   // Organic fluted root collar & 5 sculpted root buttresses
-  const flare = new THREE.CylinderGeometry(0.42, 0.72, 1.05, 10, 2);
+  const flare = new THREE.CylinderGeometry(0.42, 0.72, 1.05, 8, 2);
   flare.translate(0, 0.52, 0);
   const fPos = flare.attributes.position;
   for (let i = 0; i < fPos.count; i++) {
@@ -231,7 +278,7 @@ function buildRealisticTreeGeometries(): {
 
   for (let r = 0; r < 5; r++) {
     const yaw = (r / 5) * Math.PI * 2 + 0.25;
-    const root = new THREE.CylinderGeometry(0.11, 0.25, 1.4, 7, 2);
+    const root = new THREE.CylinderGeometry(0.11, 0.25, 1.4, 6, 1);
     root.translate(0, 0.55, 0);
     root.rotateZ(-0.78);
     root.rotateY(yaw);
@@ -240,7 +287,7 @@ function buildRealisticTreeGeometries(): {
   }
 
   // Sculpted tapered curved trunk with subtle bark fluting & organic gnarl
-  const trunk = new THREE.CylinderGeometry(0.16, 0.44, 6.2, 10, 9);
+  const trunk = new THREE.CylinderGeometry(0.16, 0.44, 6.2, 8, 6);
   trunk.translate(0, 3.1, 0);
   const tPos = trunk.attributes.position;
   for (let i = 0; i < tPos.count; i++) {
@@ -270,7 +317,7 @@ function buildRealisticTreeGeometries(): {
     const len = 2.85 + (b % 3) * 0.45;
     const tilt = 0.68 + (b % 3) * 0.12;
 
-    const limb = new THREE.CylinderGeometry(0.06, 0.165, len, 7, 3);
+    const limb = new THREE.CylinderGeometry(0.06, 0.165, len, 6, 2);
     limb.translate(0, len * 0.5, 0);
     const lPos = limb.attributes.position;
     for (let v = 0; v < lPos.count; v++) {
@@ -333,7 +380,7 @@ function buildRealisticTreeGeometries(): {
     cardAngles.forEach(([rx, ry, rz, baseSize], cardIdx) => {
       if (cIdx >= 9 && cardIdx >= 4) return;
       const sz = baseSize * scaleBias;
-      const plane = new THREE.PlaneGeometry(sz, sz, 2, 2);
+      const plane = new THREE.PlaneGeometry(sz, sz, 1, 1);
       const pAttr = plane.attributes.position;
       const cols = new Float32Array(pAttr.count * 3);
 
@@ -377,54 +424,73 @@ function buildPineTreeGeometries(): {
   pineCanopyGeo: THREE.BufferGeometry;
 } {
   const trunkParts: THREE.BufferGeometry[] = [];
-  const mainTrunk = new THREE.CylinderGeometry(0.06, 0.44, 10.8, 10, 8);
-  mainTrunk.translate(0, 5.4, 0);
+  const mainTrunk = new THREE.CylinderGeometry(0.05, 0.48, 11.4, 8, 6);
+  mainTrunk.translate(0, 5.7, 0);
   const pPos = mainTrunk.attributes.position;
   for (let i = 0; i < pPos.count; i++) {
     const vx = pPos.getX(i);
     const vy = pPos.getY(i);
     const vz = pPos.getZ(i);
     const ang = Math.atan2(vz, vx);
-    const flute = 1 + 0.08 * Math.sin(ang * 6 + vy * 0.4) * Math.max(0, 1 - vy / 6);
+    const flute = 1 + 0.1 * Math.sin(ang * 6 + vy * 0.42) * Math.max(0, 1 - vy / 6.2);
     pPos.setX(i, vx * flute + Math.sin(vy * 0.35) * 0.08);
-    pPos.setZ(i, vz * flute + Math.cos(vy * 0.32) * 0.06);
+    pPos.setZ(i, vz * flute + Math.cos(vy * 0.32) * 0.07);
   }
   mainTrunk.computeVertexNormals();
   trunkParts.push(mainTrunk);
 
   // Flared root buttresses at base so spruces sit solidly on steep alpine ground
-  for (let r = 0; r < 5; r++) {
-    const ang = (r / 5) * Math.PI * 2 + 0.28;
-    const root = new THREE.CylinderGeometry(0.11, 0.26, 1.55, 7);
-    root.translate(0, 0.62, 0);
-    root.rotateZ(0.5);
+  for (let r = 0; r < 6; r++) {
+    const ang = (r / 6) * Math.PI * 2 + 0.24;
+    const root = new THREE.CylinderGeometry(0.11, 0.27, 1.65, 7);
+    root.translate(0, 0.66, 0);
+    root.rotateZ(0.52);
     root.rotateY(ang);
-    root.translate(Math.cos(ang) * 0.19, 0, Math.sin(ang) * 0.19);
+    root.translate(Math.cos(ang) * 0.21, 0, Math.sin(ang) * 0.21);
     trunkParts.push(root);
   }
-  // Woody radial branch whorls inside the spruce silhouette (natural skeleton visible from below)
+  // Woody radial branch whorls + forked secondary twigs inside the spruce silhouette
   const limbWhorls = [
-    { y: 2.25, len: 2.2, count: 5, rotOff: 0.15 },
-    { y: 3.55, len: 1.9, count: 5, rotOff: 0.72 },
-    { y: 4.85, len: 1.6, count: 4, rotOff: 0.32 },
-    { y: 6.15, len: 1.28, count: 4, rotOff: 0.85 },
-    { y: 7.4, len: 0.96, count: 3, rotOff: 0.25 },
+    { y: 1.75, len: 2.55, count: 6, rotOff: 0.12, tilt: 1.44 },
+    { y: 2.85, len: 2.3, count: 6, rotOff: 0.64, tilt: 1.41 },
+    { y: 3.95, len: 2.0, count: 5, rotOff: 0.28, tilt: 1.38 },
+    { y: 5.05, len: 1.7, count: 5, rotOff: 0.85, tilt: 1.34 },
+    { y: 6.15, len: 1.4, count: 4, rotOff: 0.42, tilt: 1.28 },
+    { y: 7.2, len: 1.12, count: 4, rotOff: 0.94, tilt: 1.2 },
+    { y: 8.2, len: 0.82, count: 3, rotOff: 0.32, tilt: 1.1 },
   ];
   for (const lw of limbWhorls) {
     for (let i = 0; i < lw.count; i++) {
       const ang = (i / lw.count) * Math.PI * 2 + lw.rotOff;
-      const limb = new THREE.CylinderGeometry(0.025, 0.068, lw.len, 6);
+      const limb = new THREE.CylinderGeometry(0.024, 0.072, lw.len, 6);
       limb.translate(0, lw.len * 0.5, 0);
-      limb.rotateX(1.38);
+      limb.rotateX(lw.tilt);
       limb.rotateY(ang);
       limb.translate(0, lw.y, 0);
       trunkParts.push(limb);
+
+      // Two forked secondary woody sub-branches per main limb
+      for (const side of [-1, 1]) {
+        const subLen = lw.len * 0.46;
+        const twig = new THREE.CylinderGeometry(0.012, 0.032, subLen, 5);
+        twig.translate(0, subLen * 0.5, 0);
+        twig.rotateZ(side * 0.52);
+        twig.rotateX(lw.tilt - 0.14);
+        twig.rotateY(ang + side * 0.34);
+        const reach = lw.len * 0.48;
+        twig.translate(
+          Math.sin(ang) * Math.sin(lw.tilt) * reach,
+          lw.y + Math.cos(lw.tilt) * reach,
+          Math.cos(ang) * Math.sin(lw.tilt) * reach,
+        );
+        trunkParts.push(twig);
+      }
     }
   }
   const pineWoodGeo = mergeGeometries(trunkParts, false);
   trunkParts.forEach((p) => p.dispose());
 
-  // Multi-whorl arched spruce bough sprays (dense lush pine needles)
+  // Multi-whorl lush, fluffy & bristling spruce bough sprays (3D volume + spiky tip rosettes)
   const boughs: THREE.BufferGeometry[] = [];
   const makeSpruceBoughCard = (
     cardW: number,
@@ -436,6 +502,7 @@ function buildPineTreeGeometries(): {
     yawAngle: number,
     attachY: number,
     innerAo: number,
+    radialOff = 0.08,
   ) => {
     const plane = new THREE.PlaneGeometry(cardW, cardLen, 2, 4);
     plane.translate(0, cardLen * 0.5, 0);
@@ -445,57 +512,90 @@ function buildPineTreeGeometries(): {
       const vx = pos.getX(v);
       const vy = pos.getY(v);
       const t = Math.max(0, Math.min(1, vy / cardLen));
-      const edgeCup = Math.abs(vx / Math.max(0.01, cardW * 0.5)) * 0.14;
+      const edgeCup = Math.abs(vx / Math.max(0.01, cardW * 0.5)) * 0.18;
       const archZ = Math.sin(t * Math.PI) * droopSag - t * t * tipLift + edgeCup;
       pos.setZ(v, pos.getZ(v) + archZ);
-      const light = Math.min(1.08, innerAo + t * 0.44);
-      cols[v * 3] = light * 0.92;
-      cols[v * 3 + 1] = light * 1.04;
-      cols[v * 3 + 2] = light * 0.9;
+      const light = Math.min(1.12, innerAo + t * 0.48);
+      cols[v * 3] = light * 0.9;
+      cols[v * 3 + 1] = light * 1.05;
+      cols[v * 3 + 2] = light * 0.89;
     }
     plane.setAttribute('color', new THREE.BufferAttribute(cols, 3));
     plane.rotateZ(rollAngle);
     plane.rotateX(pitchAngle);
     plane.rotateY(yawAngle);
-    plane.translate(Math.sin(yawAngle) * 0.08, attachY, Math.cos(yawAngle) * 0.08);
+    plane.translate(Math.sin(yawAngle) * radialOff, attachY, Math.cos(yawAngle) * radialOff);
     plane.computeVertexNormals();
     return plane;
   };
 
   const whorlSpecs = [
-    { y: 2.35, count: 7, len: 3.15, w: 2.25, pitch: 1.72, sag: 0.34, lift: 0.18, rotOff: 0.1, ao: 0.54 },
-    { y: 3.55, count: 7, len: 2.75, w: 2.0, pitch: 1.68, sag: 0.28, lift: 0.17, rotOff: 0.55, ao: 0.6 },
-    { y: 4.75, count: 6, len: 2.35, w: 1.8, pitch: 1.62, sag: 0.24, lift: 0.15, rotOff: 0.28, ao: 0.65 },
-    { y: 5.9, count: 6, len: 1.98, w: 1.55, pitch: 1.52, sag: 0.19, lift: 0.14, rotOff: 0.85, ao: 0.7 },
-    { y: 7.05, count: 5, len: 1.62, w: 1.28, pitch: 1.4, sag: 0.15, lift: 0.12, rotOff: 0.4, ao: 0.76 },
-    { y: 8.15, count: 5, len: 1.26, w: 1.02, pitch: 1.24, sag: 0.1, lift: 0.09, rotOff: 0.95, ao: 0.82 },
-    { y: 9.05, count: 4, len: 0.95, w: 0.8, pitch: 1.05, sag: 0.06, lift: 0.06, rotOff: 0.35, ao: 0.86 },
+    { y: 1.7, count: 8, len: 3.45, w: 2.55, pitch: 1.76, sag: 0.42, lift: 0.22, rotOff: 0.08, ao: 0.52 },
+    { y: 2.72, count: 8, len: 3.15, w: 2.32, pitch: 1.72, sag: 0.36, lift: 0.2, rotOff: 0.46, ao: 0.57 },
+    { y: 3.74, count: 7, len: 2.8, w: 2.08, pitch: 1.66, sag: 0.3, lift: 0.18, rotOff: 0.22, ao: 0.62 },
+    { y: 4.76, count: 7, len: 2.46, w: 1.86, pitch: 1.58, sag: 0.25, lift: 0.16, rotOff: 0.78, ao: 0.67 },
+    { y: 5.78, count: 6, len: 2.1, w: 1.62, pitch: 1.5, sag: 0.2, lift: 0.15, rotOff: 0.36, ao: 0.72 },
+    { y: 6.8, count: 6, len: 1.76, w: 1.38, pitch: 1.4, sag: 0.16, lift: 0.13, rotOff: 0.92, ao: 0.77 },
+    { y: 7.78, count: 5, len: 1.44, w: 1.15, pitch: 1.28, sag: 0.12, lift: 0.11, rotOff: 0.48, ao: 0.82 },
+    { y: 8.72, count: 5, len: 1.14, w: 0.94, pitch: 1.12, sag: 0.08, lift: 0.08, rotOff: 0.88, ao: 0.86 },
+    { y: 9.58, count: 4, len: 0.88, w: 0.74, pitch: 0.94, sag: 0.05, lift: 0.05, rotOff: 0.3, ao: 0.9 },
   ];
 
   for (const w of whorlSpecs) {
     for (let i = 0; i < w.count; i++) {
-      const yaw = (i / w.count) * Math.PI * 2 + w.rotOff + ((i % 2) * 0.08 - 0.04);
-      const yJitter = ((i % 2) - 0.5) * 0.18;
+      const yaw = (i / w.count) * Math.PI * 2 + w.rotOff + ((i % 2) * 0.09 - 0.045);
+      const yJitter = ((i % 2) - 0.5) * 0.2;
+      const baseY = w.y + yJitter;
+      // Three crossed & angled cards per bough for dense 3D fluffy fullness
       boughs.push(
-        makeSpruceBoughCard(w.w, w.len, w.sag, w.lift, 0.12, w.pitch, yaw, w.y + yJitter, w.ao),
+        makeSpruceBoughCard(w.w, w.len, w.sag, w.lift, 0.08, w.pitch, yaw, baseY, w.ao),
+        makeSpruceBoughCard(
+          w.w * 0.86,
+          w.len * 0.95,
+          w.sag * 0.75,
+          w.lift,
+          0.78,
+          w.pitch - 0.1,
+          yaw + 0.08,
+          baseY + 0.09,
+          w.ao + 0.04,
+        ),
         makeSpruceBoughCard(
           w.w * 0.84,
-          w.len * 0.96,
+          w.len * 0.93,
           w.sag * 0.7,
           w.lift,
-          0.92,
+          -0.78,
           w.pitch - 0.08,
-          yaw + 0.06,
-          w.y + yJitter + 0.08,
+          yaw - 0.08,
+          baseY + 0.07,
           w.ao + 0.04,
+        ),
+      );
+      // Outer spiky needle shoot rosette along outer branch tip
+      const tipDist = w.len * 0.56;
+      const tipDrop = Math.cos(w.pitch) * tipDist;
+      boughs.push(
+        makeSpruceBoughCard(
+          w.w * 0.58,
+          w.len * 0.52,
+          0.08,
+          0.05,
+          0.42,
+          w.pitch - 0.36,
+          yaw + 0.22,
+          baseY + tipDrop + 0.06,
+          w.ao + 0.1,
+          tipDist * 0.72,
         ),
       );
     }
   }
 
-  for (let i = 0; i < 5; i++) {
-    const yaw = (i / 5) * Math.PI * 2 + 0.2;
-    boughs.push(makeSpruceBoughCard(1.12, 2.2, 0.04, 0.04, 0, 0.16, yaw, 9.45, 0.85));
+  // Bristling pointed spire crown at apex
+  for (let i = 0; i < 7; i++) {
+    const yaw = (i / 7) * Math.PI * 2 + 0.2;
+    boughs.push(makeSpruceBoughCard(1.08, 2.35, 0.04, 0.04, (i % 2 === 0 ? 0.35 : -0.35), 0.22, yaw, 9.85, 0.88));
   }
 
   const pineCanopyGeo = mergeGeometries(boughs, false);
@@ -538,25 +638,30 @@ export function buildWorldEnvironment(
   options: EnvironmentBuildOptions = {},
 ): WorldEnvironment {
   const mobilePerf = Boolean(options.mobilePerf);
+  let perfTier: GraphicsPreset = options.initialPreset ?? (mobilePerf ? 'medium' : 'high');
   const worldSeed = options.worldSeed ?? 42069;
   const group = new THREE.Group();
   const staticColliders: ObstacleCollider[] = [];
   const colliders: ObstacleCollider[] = [];
   const disposables: { dispose: () => void }[] = [];
 
-  // 0. Atmospheric sunlit sky dome + glowing 3D Sun Disc & Corona
-  const skyGeo = new THREE.SphereGeometry(520, mobilePerf ? 18 : 24, mobilePerf ? 12 : 16);
+  // 0. Atmospheric Sky Dome with Morphing Volumetric-Style Clouds, Twilight Scattering, Twinkling Stars, Storm Lightning + Animated Sun, Cratered Moon & 3D Sunbeams
+  const skyGeo = new THREE.SphereGeometry(240, mobilePerf ? 24 : 32, mobilePerf ? 16 : 22);
   const skyMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
+    depthTest: false,
     depthWrite: false,
     fog: false,
     uniforms: {
       uSunDir: { value: new THREE.Vector3(-0.32, 0.46, -0.82).normalize() },
+      uMoonDir: { value: new THREE.Vector3(0.32, -0.46, 0.82).normalize() },
+      uDaylight: { value: 1.0 },
       uTime: { value: 0 },
-      uSkyTop: { value: new THREE.Color(0.32, 0.6, 0.9) },
+      uSkyTop: { value: new THREE.Color(0.28, 0.56, 0.9) },
       uSkyHorizon: { value: new THREE.Color(0.84, 0.91, 0.96) },
       uSunColor: { value: new THREE.Color(1.0, 0.93, 0.76) },
       uOvercast: { value: 0.0 },
+      uLightning: { value: 0.0 },
     },
     vertexShader: `
       varying vec3 vWorldDir;
@@ -568,11 +673,14 @@ export function buildWorldEnvironment(
     fragmentShader: `
       varying vec3 vWorldDir;
       uniform vec3 uSunDir;
+      uniform vec3 uMoonDir;
+      uniform float uDaylight;
       uniform float uTime;
       uniform vec3 uSkyTop;
       uniform vec3 uSkyHorizon;
       uniform vec3 uSunColor;
       uniform float uOvercast;
+      uniform float uLightning;
 
       float hash21(vec2 p) {
         p = fract(p * vec2(123.34, 456.21));
@@ -591,75 +699,416 @@ export function buildWorldEnvironment(
         return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
       }
 
-      float fbm(vec2 p) {
+      const mat2 CLOUD_ROT = mat2(0.80, 0.60, -0.60, 0.80);
+
+      float fbm4(vec2 p) {
         float v = 0.0;
-        float a = 0.5;
+        float a = 0.52;
         for (int i = 0; i < 4; i++) {
           v += a * noise2(p);
-          p = p * 2.03 + vec2(17.1, 31.7);
-          a *= 0.5;
+          p = CLOUD_ROT * p * 2.07 + vec2(13.7, 29.3);
+          a *= 0.49;
         }
+        return v;
+      }
+
+      float fbm2(vec2 p) {
+        float v = 0.58 * noise2(p);
+        v += 0.32 * noise2(CLOUD_ROT * p * 2.15 + vec2(9.2, 17.4));
         return v;
       }
 
       void main() {
         vec3 dir = normalize(vWorldDir);
         float h = clamp(dir.y, 0.0, 1.0);
-        vec3 col = mix(uSkyHorizon, uSkyTop, pow(h, 0.52));
+        vec3 skyCol = mix(uSkyHorizon, uSkyTop, pow(h, 0.48));
 
-        if (dir.y > 0.03) {
-          vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.42 + vec2(uTime * 0.014, uTime * 0.006);
-          float c = fbm(cloudUv);
-          float startEdge = mix(0.49, 0.24, uOvercast);
-          float cloudMask = smoothstep(startEdge, 0.78, c) * smoothstep(0.03, 0.24, dir.y);
-          vec3 cloudCol = mix(vec3(0.92, 0.95, 0.99), vec3(0.64, 0.69, 0.76), uOvercast);
-          cloudCol = mix(cloudCol, uSunColor, clamp(dot(dir, uSunDir) * 0.45 + 0.35, 0.0, 0.65) * (1.0 - uOvercast * 0.75));
-          col = mix(col, cloudCol, cloudMask * mix(0.66, 0.9, uOvercast));
+        float sunVis = smoothstep(-0.14, 0.16, uSunDir.y);
+        float moonVis = smoothstep(-0.1, 0.18, uMoonDir.y);
+        float sunAmt = max(dot(dir, uSunDir), 0.0);
+        float moonAmt = max(dot(dir, uMoonDir), 0.0);
+        float clearFactor = 1.0 - uOvercast * 0.78;
+
+        // Golden-hour / Dark-Fantasy blood-amber dusk horizon scattering band
+        float horizonGlow = exp(-h * 5.2);
+        float duskBand = smoothstep(0.32, 0.0, abs(uSunDir.y - 0.06)) * (1.0 - uOvercast * 0.65);
+        vec3 duskTint = vec3(0.86, 0.34, 0.14) * (0.45 + 0.55 * pow(sunAmt, 2.2));
+        skyCol = mix(skyCol, skyCol + duskTint * 0.55, horizonGlow * duskBand);
+
+        // Starry night sky + subtle Milky Way veil when daylight fades
+        float nightMask = clamp(1.0 - uDaylight * 1.45, 0.0, 1.0) * (1.0 - uOvercast * 0.92);
+        if (nightMask > 0.02 && dir.y > 0.03) {
+          vec2 starGrid = dir.xz / (dir.y + 0.45) * 95.0;
+          vec2 sid = floor(starGrid);
+          vec2 sf = fract(starGrid) - 0.5;
+          float sr = hash21(sid);
+          if (sr > 0.945) {
+            float twinkle = 0.58 + 0.42 * sin(uTime * (2.4 + sr * 4.5) + sr * 62.8);
+            float starDist = length(sf - (vec2(hash21(sid + 1.3), hash21(sid + 5.7)) - 0.5) * 0.65);
+            float starPt = smoothstep(0.18, 0.02, starDist) * twinkle * smoothstep(0.03, 0.35, dir.y);
+            vec3 starCol = mix(vec3(0.75, 0.86, 1.0), vec3(1.0, 0.92, 0.78), fract(sr * 37.0));
+            skyCol += starCol * starPt * nightMask * 1.4;
+          }
+          float band = exp(-pow((dir.x * 0.65 + dir.z * 0.76) * 2.4, 2.0)) * fbm2(dir.xz * 2.5 + 1.7);
+          skyCol += vec3(0.06, 0.09, 0.16) * band * nightMask * smoothstep(0.08, 0.5, dir.y);
         }
 
-        float sunAmt = max(dot(dir, uSunDir), 0.0);
-        float clearSun = 1.0 - uOvercast * 0.78;
-        col += uSunColor * pow(sunAmt, 10.0) * 0.44 * clearSun;
-        col += vec3(1.0, 0.98, 0.9) * pow(sunAmt, 220.0) * 1.35 * clearSun;
-        gl_FragColor = vec4(col, 1.0);
+        // Solar & lunar atmospheric glow behind storm clouds
+        skyCol += uSunColor * pow(sunAmt, 5.0) * 0.28 * clearFactor * sunVis;
+        skyCol += vec3(0.55, 0.68, 0.95) * pow(moonAmt, 7.0) * 0.22 * clearFactor * moonVis * (1.0 - uDaylight * 0.72);
+
+        vec3 activeLightDir = uDaylight > 0.25 ? uSunDir : uMoonDir;
+        vec3 activeLightCol = mix(vec3(0.52, 0.66, 0.94), uSunColor, clamp(uDaylight * 1.15, 0.0, 1.0));
+        float activeAmt = uDaylight > 0.25 ? sunAmt * sunVis : moonAmt * moonVis;
+
+        if (dir.y > 0.012) {
+          float horizonFade = smoothstep(0.012, 0.24, dir.y);
+          vec2 domeUv = dir.xz / (dir.y + 0.14);
+
+          // High-altitude wispy cirrus streaks morphing slowly in time
+          vec2 cirrusUv = domeUv * vec2(0.85, 2.35) + vec2(uTime * 0.008, uTime * 0.003);
+          float cWarp = fbm2(cirrusUv * 0.75 + vec2(uTime * 0.012, -uTime * 0.009));
+          float cirrusNoise = fbm2(cirrusUv * 2.1 + vec2(cWarp * 1.55, -cWarp * 1.05));
+          float cirrusAlpha = smoothstep(0.42, 0.82, cirrusNoise) * horizonFade * (0.28 + 0.22 * uOvercast);
+          vec3 cirrusDay = mix(vec3(0.62, 0.66, 0.72), activeLightCol * 0.95, pow(activeAmt, 2.2) * 0.52);
+          vec3 cirrusCol = mix(vec3(0.13, 0.17, 0.25), cirrusDay, 0.22 + 0.78 * uDaylight);
+          skyCol = mix(skyCol, cirrusCol, cirrusAlpha * (1.0 - uOvercast * 0.45));
+
+          // Morphing Brooding Cumulus / Storm Clouds: wind advection + continuous shape-morphing domain warp
+          vec2 wind = vec2(uTime * 0.015, uTime * 0.006);
+          float morphT = uTime * 0.042;
+          vec2 baseUv = domeUv * 1.32 + wind;
+          float swirlA = fbm2(baseUv * 0.56 + vec2(sin(morphT * 0.7) * 0.65, cos(morphT * 0.5) * 0.65));
+          float swirlB = fbm2(baseUv * 1.18 - vec2(morphT * 0.45, -morphT * 0.32));
+          vec2 cloudUv = baseUv + vec2(swirlA - 0.48, swirlB - 0.46) * (0.78 + 0.28 * sin(morphT));
+
+          float baseShape = fbm4(cloudUv);
+          float billowDetail = fbm2(cloudUv * 2.45 + vec2(morphT * 0.35, -morphT * 0.28));
+          float density = mix(baseShape, baseShape * 0.68 + billowDetail * 0.36, 0.55);
+
+          // Dramatic brooding cloud deck always drifting overhead with luminous breaks
+          float skyBreath = 0.045 * sin(uTime * 0.075);
+          float coverage = mix(0.36 + skyBreath, 0.16, uOvercast);
+          float cloudMask = smoothstep(coverage, coverage + 0.28, density);
+
+          // Directional lighting + deep volumetric underside occlusion + internal cloud storm lightning
+          vec2 lStep = normalize(activeLightDir.xz + vec2(0.0001)) * 0.15;
+          float lSample = fbm4(cloudUv + lStep);
+          float thickness = clamp(density - coverage, 0.0, 0.58) * 1.95;
+          float litFactor = clamp(0.50 + (density - lSample) * 3.5 - thickness * 0.44, 0.06, 1.0);
+
+          vec3 dayBright = mix(vec3(0.76, 0.76, 0.74), vec3(0.46, 0.50, 0.56), uOvercast * 0.85);
+          dayBright = mix(dayBright, activeLightCol * 1.08, clamp(pow(activeAmt, 1.9) * 0.52 + 0.18, 0.0, 0.74) * clearFactor);
+          vec3 nightBright = mix(vec3(0.11, 0.14, 0.22), vec3(0.38, 0.48, 0.66), pow(moonAmt, 2.5) * moonVis * (1.0 - uOvercast * 0.65));
+          vec3 cloudBright = mix(nightBright, dayBright, clamp(uDaylight * 1.08, 0.0, 1.0));
+
+          vec3 dayShade = mix(mix(uSkyTop * 0.72, vec3(0.24, 0.29, 0.36), 0.64), vec3(0.13, 0.16, 0.21), uOvercast);
+          vec3 nightShade = mix(vec3(0.03, 0.04, 0.08), vec3(0.06, 0.08, 0.13), uOvercast);
+          vec3 cloudShade = mix(nightShade, dayShade, clamp(uDaylight * 1.08, 0.0, 1.0));
+          vec3 cloudCol = mix(cloudShade, cloudBright, litFactor);
+
+          // Ember dusk blush on cloud undersides when sun is low
+          cloudCol += vec3(0.85, 0.34, 0.15) * duskBand * (1.0 - uOvercast * 0.7) * (0.24 + 0.48 * litFactor);
+
+          // Dramatic Mie forward-scattering silver/gold lining around Sun or Moon
+          float edgeBell = smoothstep(coverage - 0.02, coverage + 0.10, density) * (1.0 - smoothstep(coverage + 0.12, coverage + 0.35, density));
+          float silver = edgeBell * pow(activeAmt, 3.6) * (0.45 + 0.55 * clearFactor) * (0.65 + 0.35 * uDaylight);
+          cloudCol += activeLightCol * silver * 1.15;
+
+          // Subtle sheet lightning glow inside dense storm clouds
+          if (uLightning > 0.01) {
+            float flashMask = smoothstep(0.42, 0.80, billowDetail) * smoothstep(0.22, 0.62, thickness);
+            cloudCol += vec3(0.74, 0.86, 1.0) * uLightning * flashMask * 2.1;
+          }
+
+          cloudCol = mix(uSkyHorizon, cloudCol, mix(0.38, 1.0, horizonFade));
+          float finalCloudAlpha = cloudMask * horizonFade * mix(0.90, 0.99, uOvercast);
+          skyCol = mix(skyCol, cloudCol, finalCloudAlpha);
+        }
+
+        skyCol += uSunColor * pow(sunAmt, 16.0) * 0.42 * clearFactor * sunVis;
+        skyCol += vec3(1.0, 0.98, 0.92) * pow(sunAmt, 240.0) * 1.15 * clearFactor * sunVis;
+        gl_FragColor = vec4(skyCol, 1.0);
       }
     `,
   });
   const skyDome = new THREE.Mesh(skyGeo, skyMat);
   skyDome.frustumCulled = false;
+  skyDome.renderOrder = -10;
   group.add(skyDome);
   disposables.push(skyGeo, skyMat);
 
-  // Visible 3D Sun Disc & Soft Golden Corona synced to sunLight
-  const sunDiscGeo = new THREE.SphereGeometry(14, 16, 16);
-  const sunDiscMat = new THREE.MeshBasicMaterial({ color: 0xfff8dc, fog: false });
+  // Visible 3D Animated Photosphere Sun + Soft Radial Corona
+  const sunDiscGeo = new THREE.SphereGeometry(8.6, 24, 20);
+  const sunDiscMat = new THREE.ShaderMaterial({
+    fog: false,
+    depthWrite: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uSunColor: { value: new THREE.Color(1.0, 0.94, 0.78) },
+      uVisibility: { value: 1.0 },
+    },
+    vertexShader: `
+      varying vec3 vNormalDir;
+      varying vec3 vLocalPos;
+      varying vec3 vWorldPos;
+      void main() {
+        vLocalPos = normalize(position);
+        vNormalDir = normalize(mat3(modelMatrix) * normal);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform vec3 uSunColor;
+      uniform float uVisibility;
+      varying vec3 vNormalDir;
+      varying vec3 vLocalPos;
+      varying vec3 vWorldPos;
+      float sHash(vec3 p) {
+        p = fract(p * 0.3183099 + 0.1);
+        p *= 17.0;
+        return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+      }
+      float sNoise(vec3 x) {
+        vec3 i = floor(x);
+        vec3 f = fract(x);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(mix(sHash(i), sHash(i + vec3(1,0,0)), f.x), mix(sHash(i + vec3(0,1,0)), sHash(i + vec3(1,1,0)), f.x), f.y),
+          mix(mix(sHash(i + vec3(0,0,1)), sHash(i + vec3(1,0,1)), f.x), mix(sHash(i + vec3(0,1,1)), sHash(i + vec3(1,1,1)), f.x), f.y),
+          f.z
+        );
+      }
+      void main() {
+        vec3 viewD = normalize(cameraPosition - vWorldPos);
+        float centerFac = clamp(dot(normalize(vNormalDir), viewD), 0.0, 1.0);
+        float gran = sNoise(vLocalPos * 9.0 + vec3(uTime * 0.14, -uTime * 0.09, uTime * 0.11));
+        float fine = sNoise(vLocalPos * 20.0 - vec3(uTime * 0.22));
+        float plasma = gran * 0.65 + fine * 0.35;
+        vec3 rimCol = uSunColor * vec3(1.0, 0.62, 0.25);
+        vec3 coreCol = mix(uSunColor, vec3(1.0, 0.99, 0.94), 0.72);
+        vec3 col = mix(rimCol, coreCol, pow(centerFac, 0.55));
+        col *= 0.88 + plasma * 0.32;
+        gl_FragColor = vec4(col * (1.28 * uVisibility + 0.15), 1.0);
+      }
+    `,
+  });
   const sunDisc = new THREE.Mesh(sunDiscGeo, sunDiscMat);
-  const sunHaloGeo = new THREE.SphereGeometry(30, 16, 16);
-  const sunHaloMat = new THREE.MeshBasicMaterial({
-    color: 0xfde68a,
+
+  const sunHaloGeo = new THREE.SphereGeometry(24.0, 20, 16);
+  const sunHaloMat = new THREE.ShaderMaterial({
     transparent: true,
-    opacity: 0.28,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
     fog: false,
+    uniforms: {
+      uSunColor: { value: new THREE.Color(1.0, 0.9, 0.62) },
+      uOpacity: { value: 0.42 },
+    },
+    vertexShader: `
+      varying vec3 vNrm;
+      varying vec3 vWPos;
+      void main() {
+        vNrm = normalize(mat3(modelMatrix) * normal);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uSunColor;
+      uniform float uOpacity;
+      varying vec3 vNrm;
+      varying vec3 vWPos;
+      void main() {
+        vec3 vd = normalize(cameraPosition - vWPos);
+        float facing = max(dot(normalize(vNrm), vd), 0.0);
+        float glow = pow(facing, 3.2) * uOpacity;
+        gl_FragColor = vec4(uSunColor * glow, glow);
+      }
+    `,
   });
   const sunHalo = new THREE.Mesh(sunHaloGeo, sunHaloMat);
   const sunGroup = new THREE.Group();
   sunGroup.add(sunDisc, sunHalo);
-  sunGroup.position.set(-100, 145, -260);
+  sunGroup.position.set(-60, 86, -150);
   group.add(sunGroup);
   disposables.push(sunDiscGeo, sunDiscMat, sunHaloGeo, sunHaloMat);
 
+  // Realistic Cratered Moon with Sun-Lit Phase & Silvery Atmospheric Halo
+  const moonDiscGeo = new THREE.SphereGeometry(7.2, 28, 22);
+  const moonDiscMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    fog: false,
+    uniforms: {
+      uAlbedoMap: { value: textures.moonAlbedo },
+      uNormalMap: { value: textures.moonNormal },
+      uSunDir: { value: new THREE.Vector3(-0.32, 0.46, -0.82).normalize() },
+      uAlpha: { value: 0.0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vWPos;
+      varying vec3 vWNrm;
+      void main() {
+        vUv = uv;
+        vWNrm = normalize(mat3(modelMatrix) * normal);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uAlbedoMap;
+      uniform sampler2D uNormalMap;
+      uniform vec3 uSunDir;
+      uniform float uAlpha;
+      varying vec2 vUv;
+      varying vec3 vWPos;
+      varying vec3 vWNrm;
+      void main() {
+        vec3 albedo = texture2D(uAlbedoMap, vUv).rgb;
+        vec3 tNrm = texture2D(uNormalMap, vUv).xyz * 2.0 - 1.0;
+        vec3 n = normalize(vWNrm);
+        vec3 upRef = abs(n.y) < 0.98 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 t = normalize(cross(upRef, n));
+        vec3 b = cross(n, t);
+        vec3 perturbed = normalize(n + t * tNrm.x * 0.72 + b * tNrm.y * 0.72);
+        // Illuminated phase from sun direction + gentle earthshine on dark crescent
+        float ndl = max(dot(perturbed, normalize(uSunDir)), 0.0);
+        float rimWrap = smoothstep(-0.12, 0.35, dot(n, normalize(uSunDir)));
+        vec3 lit = albedo * (vec3(0.08, 0.11, 0.17) + vec3(1.08, 1.06, 1.02) * (0.28 + 0.92 * pow(ndl, 0.85)) * (0.35 + 0.65 * rimWrap));
+        gl_FragColor = vec4(lit, uAlpha);
+      }
+    `,
+  });
+  const moonDisc = new THREE.Mesh(moonDiscGeo, moonDiscMat);
+  const moonHaloGeo = new THREE.SphereGeometry(17.5, 20, 16);
+  const moonHaloMat = new THREE.ShaderMaterial({
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: false,
+    uniforms: {
+      uMoonColor: { value: new THREE.Color(0.68, 0.8, 1.0) },
+      uOpacity: { value: 0.0 },
+    },
+    vertexShader: `
+      varying vec3 vNrm;
+      varying vec3 vWPos;
+      void main() {
+        vNrm = normalize(mat3(modelMatrix) * normal);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uMoonColor;
+      uniform float uOpacity;
+      varying vec3 vNrm;
+      varying vec3 vWPos;
+      void main() {
+        vec3 vd = normalize(cameraPosition - vWPos);
+        float facing = max(dot(normalize(vNrm), vd), 0.0);
+        float glow = pow(facing, 3.6) * uOpacity;
+        gl_FragColor = vec4(uMoonColor * glow, glow);
+      }
+    `,
+  });
+  const moonHalo = new THREE.Mesh(moonHaloGeo, moonHaloMat);
+  const moonGroup = new THREE.Group();
+  moonGroup.add(moonDisc, moonHalo);
+  moonGroup.position.set(60, -86, 150);
+  group.add(moonGroup);
+  disposables.push(moonDiscGeo, moonDiscMat, moonHaloGeo, moonHaloMat);
+
+  // 0b. 3D Volumetric-Style Falling Sunbeams / Moonbeams Shafts around Player
+  const sunShaftGeo = new THREE.PlaneGeometry(8.5, 58, 1, 1);
+  const sunShaftMat = new THREE.ShaderMaterial({
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    fog: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uColor: { value: new THREE.Color(1.0, 0.91, 0.72) },
+      uIntensity: { value: 0.14 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vWNrm;
+      varying vec3 vWPos;
+      void main() {
+        vUv = uv;
+        vWNrm = normalize(mat3(modelMatrix) * normal);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform vec3 uColor;
+      uniform float uIntensity;
+      varying vec2 vUv;
+      varying vec3 vWNrm;
+      varying vec3 vWPos;
+      void main() {
+        float xFade = sin(vUv.x * 3.14159265);
+        xFade = pow(max(xFade, 0.0), 1.85);
+        float yFade = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.2, vUv.y);
+        float streak = 0.52 + 0.48 * sin(vUv.x * 22.0 + uTime * 0.42 + vWPos.x * 0.15) * cos(vUv.x * 9.0 - uTime * 0.25);
+        vec3 viewD = normalize(cameraPosition - vWPos);
+        float viewFade = pow(abs(dot(normalize(vWNrm), viewD)), 0.75);
+        float alpha = xFade * yFade * streak * viewFade * uIntensity;
+        if (alpha < 0.002) discard;
+        gl_FragColor = vec4(uColor * alpha, alpha);
+      }
+    `,
+  });
+  const sunShaftGroup = new THREE.Group();
+  const shaftCount = mobilePerf ? 6 : 10;
+  for (let i = 0; i < shaftCount; i++) {
+    const ang = (i / shaftCount) * Math.PI * 2 + 0.35;
+    const rad = 11 + (i % 3) * 8.5;
+    const dx = Math.cos(ang) * rad;
+    const dz = Math.sin(ang) * rad;
+    const m = new THREE.Mesh(sunShaftGeo, sunShaftMat);
+    m.position.set(dx, 20, dz);
+    m.rotation.y = ang + Math.PI * 0.5;
+    const sx = 0.85 + (i % 3) * 0.26;
+    m.scale.set(sx, 1, 1);
+    sunShaftGroup.add(m);
+  }
+  group.add(sunShaftGroup);
+  disposables.push(sunShaftGeo, sunShaftMat);
+
   // 1. Shared Terrain Material (world-space multi-scale turf, riverbank sand/pebbles, cliff rock, village cobble, seasonal tint, snow)
   const caveOriginsVec = CAVE_SITES.map((s) => {
-    const fY = caveFloorYAt(s, 4.5);
-    return new THREE.Vector4(s.x, s.z, fY - 0.45, fY + 5.85);
+    const fY = caveFloorYAt(s, CAVE_PORTAL_Z);
+    return new THREE.Vector4(s.x, s.z, fY - 0.55, fY + 8.1);
   });
   const caveRotVec = CAVE_SITES.map((s) => new THREE.Vector2(Math.cos(s.rot), Math.sin(s.rot)));
   const terrainUniforms = {
     uSeasonTint: { value: new THREE.Color(1, 1, 1) },
     uSnowMix: { value: 0 },
     uWetness: { value: 0 },
+    uPuddleFill: { value: 0 },
+    uRainRate: { value: 0 },
+    uOvercast: { value: 0 },
+    uDaylight: { value: 1 },
+    uTime: { value: 0 },
+    uSunDir: { value: new THREE.Vector3(-0.32, 0.46, -0.82).normalize() },
+    uMoonDir: { value: new THREE.Vector3(0.32, -0.46, 0.82).normalize() },
+    uSkyTop: { value: skyMat.uniforms.uSkyTop.value },
+    uSkyHorizon: { value: skyMat.uniforms.uSkyHorizon.value },
+    uMossMap: { value: textures.mossFloorTile },
     uSandMap: { value: textures.sandBankTile },
     uRockMap: { value: textures.cliffRockTile },
     uPlazaMap: { value: textures.plazaCobble },
@@ -672,16 +1121,26 @@ export function buildWorldEnvironment(
     const mat = new THREE.MeshStandardMaterial({
       vertexColors: true,
       map: textures.grassTile,
-      normalMap: mobilePerf ? null : textures.grassNormal,
-      normalScale: new THREE.Vector2(0.28, 0.28),
+      normalMap: isCoarse ? null : textures.grassNormal,
+      normalScale: new THREE.Vector2(mobilePerf ? 1.05 : 1.52, mobilePerf ? 1.05 : 1.52),
       roughness: 0.92,
-      metalness: 0.01,
+      metalness: 0.02,
     });
-    mat.customProgramCacheKey = () => (isCoarse ? 'terrain_coarse_v2' : 'terrain_hi_v2');
+    mat.customProgramCacheKey = () => (isCoarse ? 'terrain_coarse_v5' : 'terrain_hi_v5');
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uSeasonTint = terrainUniforms.uSeasonTint;
       shader.uniforms.uSnowMix = terrainUniforms.uSnowMix;
       shader.uniforms.uWetness = terrainUniforms.uWetness;
+      shader.uniforms.uPuddleFill = terrainUniforms.uPuddleFill;
+      shader.uniforms.uRainRate = terrainUniforms.uRainRate;
+      shader.uniforms.uOvercast = terrainUniforms.uOvercast;
+      shader.uniforms.uDaylight = terrainUniforms.uDaylight;
+      shader.uniforms.uTime = terrainUniforms.uTime;
+      shader.uniforms.uSunDir = terrainUniforms.uSunDir;
+      shader.uniforms.uMoonDir = terrainUniforms.uMoonDir;
+      shader.uniforms.uSkyTop = terrainUniforms.uSkyTop;
+      shader.uniforms.uSkyHorizon = terrainUniforms.uSkyHorizon;
+      shader.uniforms.uMossMap = terrainUniforms.uMossMap;
       shader.uniforms.uSandMap = terrainUniforms.uSandMap;
       shader.uniforms.uRockMap = terrainUniforms.uRockMap;
       shader.uniforms.uPlazaMap = terrainUniforms.uPlazaMap;
@@ -701,6 +1160,16 @@ export function buildWorldEnvironment(
         `uniform vec3 uSeasonTint;
         uniform float uSnowMix;
         uniform float uWetness;
+        uniform float uPuddleFill;
+        uniform float uRainRate;
+        uniform float uOvercast;
+        uniform float uDaylight;
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform vec3 uMoonDir;
+        uniform vec3 uSkyTop;
+        uniform vec3 uSkyHorizon;
+        uniform sampler2D uMossMap;
         uniform sampler2D uSandMap;
         uniform sampler2D uRockMap;
         uniform sampler2D uPlazaMap;
@@ -709,16 +1178,55 @@ export function buildWorldEnvironment(
         uniform vec4 uCaveOrigins[10];
         uniform vec2 uCaveRot[10];
         varying vec3 vWorldPos;
-        varying vec3 vWorldNrm;\n` + shader.fragmentShader;
+        varying vec3 vWorldNrm;
+
+        float tHash(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 34.23);
+          return fract(p.x * p.y);
+        }
+        float tValueNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(tHash(i), tHash(i + vec2(1.0, 0.0)), f.x),
+            mix(tHash(i + vec2(0.0, 1.0)), tHash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
+        float tFbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.55;
+          for (int i = 0; i < 3; i++) {
+            v += a * tValueNoise(p);
+            p = p * 2.07 + vec2(13.4, 7.9);
+            a *= 0.45;
+          }
+          return v;
+        }
+        vec2 tPuddleRippleSlope(vec2 xz, float t) {
+          vec2 cellPos = xz * 1.15;
+          vec2 cid = floor(cellPos);
+          vec2 cf = fract(cellPos) - 0.5;
+          float rnd = tHash(cid);
+          vec2 dropOffset = (vec2(tHash(cid + 4.3), tHash(cid + 9.1)) - 0.5) * 0.45;
+          vec2 dVec = cf - dropOffset;
+          float dist = length(dVec);
+          float phase = fract(t * (0.85 + rnd * 0.55) + rnd * 6.2831);
+          float ringR = phase * 0.44;
+          float ringBand = exp(-pow((dist - ringR) * 20.0, 2.0)) * (1.0 - phase) * step(0.18, rnd);
+          return (dist > 0.001 ? dVec / dist : vec2(0.0)) * sin((dist - ringR) * 46.0) * ringBand * 0.32;
+        }\n` + shader.fragmentShader;
       const cavePortalCutout = `
           for (int ci = 0; ci < 10; ci++) {
             vec2 cd = vWorldPos.xz - uCaveOrigins[ci].xy;
-            if (abs(cd.x) < 12.0 && abs(cd.y) < 12.0) {
+            if (abs(cd.x) < 16.0 && abs(cd.y) < 16.0) {
               float ccs = uCaveRot[ci].x;
               float csn = uCaveRot[ci].y;
               float clx = cd.x * ccs - cd.y * csn;
               float clz = cd.x * csn + cd.y * ccs;
-              if (abs(clx) < 3.52 && clz > -4.5 && clz < 4.75 && vWorldPos.y > uCaveOrigins[ci].z && vWorldPos.y < uCaveOrigins[ci].w) {
+              if (abs(clx) < 5.34 && clz > -5.5 && clz < 6.85 && vWorldPos.y > uCaveOrigins[ci].z && vWorldPos.y < uCaveOrigins[ci].w) {
                 discard;
               }
             }
@@ -739,11 +1247,24 @@ export function buildWorldEnvironment(
         .replace(
           '#include <map_fragment>',
           `#ifdef USE_MAP
-            vec2 gUv1 = vWorldPos.xz * 0.16;
-            vec2 gUv2 = vWorldPos.xz * 0.053 + vec2(0.37, 0.71);
-            vec4 grassA = texture2D(map, gUv1);
-            vec4 grassB = texture2D(map, gUv2);
-            vec3 groundTex = mix(grassA.rgb, grassB.rgb, 0.42);
+            // Multi-scale Dark Earth/Soil/Loam/Pebbles beneath grass + organic mossy patches
+            vec2 soilUv1 = vWorldPos.xz * 0.23;
+            vec2 soilUv2 = vWorldPos.xz * 0.072 + vec2(0.37, 0.71);
+            vec3 soilA = texture2D(map, soilUv1).rgb;
+            vec3 soilB = texture2D(map, soilUv2).rgb;
+            float soilMacro = tFbm(vWorldPos.xz * 0.045);
+            vec3 soilTex = mix(soilA, soilB, 0.38) * mix(0.76, 1.14, soilMacro);
+
+            vec3 mossA = texture2D(uMossMap, vWorldPos.xz * 0.20).rgb;
+            vec3 mossB = texture2D(uMossMap, vWorldPos.xz * 0.068 + vec2(0.19, 0.53)).rgb;
+            vec3 mossTex = mix(mossA, mossB, 0.42);
+
+            // Organic irregular moss vs exposed rich earth/soil splatting
+            float mossNoise = tFbm(vWorldPos.xz * 0.092) * 0.70 + tValueNoise(vWorldPos.xz * 0.34) * 0.30;
+            float slopeMask = 1.0 - smoothstep(0.58, 0.86, vWorldNrm.y);
+            float highMask = smoothstep(7.2, 15.5, vWorldPos.y);
+            float mossPatch = smoothstep(0.45, 0.76, mossNoise) * (1.0 - slopeMask * 0.9) * (1.0 - highMask * 0.8);
+            vec3 groundTex = mix(soilTex, mossTex, mossPatch * 0.84);
 
             // World-space Desert dunes sand blend
             float desX = clamp((vWorldPos.x - 280.0) / 85.0, 0.0, 1.0);
@@ -751,29 +1272,36 @@ export function buildWorldEnvironment(
             float desSouth = clamp((vWorldPos.z - 620.0) / 100.0, 0.0, 1.0);
             float desertMask = max(desSouth, desX * desZ);
 
-            // World-space riverbank sand & pebbles near river level (exact match to riverCenterX)
+            // World-space riverbank sand, wet mud collar & pebbles near river level
             float tRC = 16.0 + sin(vWorldPos.z * 0.04) * 9.5 + cos(vWorldPos.z * 0.018) * 4.5 + sin(vWorldPos.z * 0.0042) * 34.0 + sin(vWorldPos.z * 0.0011) * 95.0;
             float tRW = 5.4 + sin(vWorldPos.z * 0.08 + 1.2) * 0.7;
             float rEdge = abs(vWorldPos.x - tRC) - tRW;
             float sandMask = clamp((1.0 - smoothstep(0.2, 3.2, rEdge)) * (1.0 - smoothstep(0.65, 2.05, vWorldPos.y)), 0.0, 1.0);
-            vec3 sandCol = texture2D(uSandMap, vWorldPos.xz * 0.24).rgb;
+            float mudBankMask = clamp((1.0 - smoothstep(1.5, 5.0, rEdge)) * (1.0 - sandMask) * (1.0 - smoothstep(1.2, 2.8, vWorldPos.y)), 0.0, 1.0);
+            vec3 sandCol = texture2D(uSandMap, vWorldPos.xz * 0.24).rgb * vec3(0.84, 0.80, 0.74);
 
-            // Steep slopes & mountain heights get stratified cliff rock
-            float slopeMask = 1.0 - smoothstep(0.58, 0.86, vWorldNrm.y);
-            float highMask = smoothstep(7.5, 16.0, vWorldPos.y);
-            float rockMask = clamp(max(slopeMask * 0.95, highMask * 0.85), 0.0, 1.0);
+            // Steep slopes & mountain heights get stratified dark cliff rock
+            float rockMask = clamp(max(slopeMask * 0.96, highMask * 0.86), 0.0, 1.0);
             vec3 rockCol = texture2D(uRockMap, vec2(vWorldPos.x * 0.11 + vWorldPos.z * 0.07, vWorldPos.y * 0.16)).rgb;
 
-            // Village plaza cobble blend
+            // Village plaza weathered cobble blend
             float plazaD = length(vWorldPos.xz - uVillageCenter);
             float plazaMask = 1.0 - smoothstep(16.0, 23.5, plazaD);
-            vec3 plazaCol = texture2D(uPlazaMap, vWorldPos.xz * 0.22).rgb;
+            vec3 plazaCol = texture2D(uPlazaMap, vWorldPos.xz * 0.22).rgb * 0.86;
 
-            vec3 finalSurf = mix(groundTex, sandCol * vec3(1.12, 0.98, 0.74), desertMask * 0.92);
+            vec3 finalSurf = mix(groundTex, groundTex * vec3(0.72, 0.64, 0.56), mudBankMask * 0.65);
+            finalSurf = mix(finalSurf, sandCol * vec3(1.06, 0.92, 0.68), desertMask * 0.92);
             finalSurf = mix(finalSurf, sandCol, sandMask * 0.88);
             finalSurf = mix(finalSurf, rockCol, rockMask * (1.0 - sandMask * 0.5) * (1.0 - desertMask * 0.35));
             finalSurf = mix(finalSurf, plazaCol, plazaMask * 0.88);
-            diffuseColor.rgb *= mix(finalSurf, finalSurf * 1.15, 0.2);
+
+            // Micro-cavity soil crevice occlusion + steep slope AO + drifting storm-cloud shadows
+            float texLum = dot(finalSurf, vec3(0.299, 0.587, 0.114));
+            float cavityAo = mix(0.68, 1.06, smoothstep(0.05, 0.34, texLum));
+            float slopeAo = mix(0.66, 1.0, smoothstep(0.42, 0.96, vWorldNrm.y));
+            float cloudShadowCoord = tValueNoise(vWorldPos.xz * 0.016 + vec2(uTime * 0.032, uTime * 0.013));
+            float cloudShade = mix(1.0, 0.56, smoothstep(0.44, 0.76, cloudShadowCoord) * (1.0 - uOvercast * 0.55));
+            diffuseColor.rgb *= finalSurf * cavityAo * slopeAo * cloudShade;
           #endif`,
         )
         .replace(
@@ -784,16 +1312,95 @@ export function buildWorldEnvironment(
           float dBlendS = clamp((vWorldPos.z - 620.0) / 100.0, 0.0, 1.0);
           float dMask = max(dBlendS, dBlendX * dBlendZ);
           float isGrass = smoothstep(0.55, 0.86, vWorldNrm.y) * (1.0 - smoothstep(5.8, 10.0, vWorldPos.y)) * (1.0 - dMask);
-          diffuseColor.rgb *= mix(vec3(1.0), uSeasonTint, isGrass * 0.65);
+          diffuseColor.rgb *= mix(vec3(1.0), uSeasonTint, isGrass * (0.28 + 0.55 * mossPatch));
           float snowNoise = fract(sin(dot(floor(vWorldPos.xz * 0.45), vec2(12.9898, 78.233))) * 43758.5453);
           float snowAmt = uSnowMix * (1.0 - dMask * 0.75) * smoothstep(0.45, 0.85, vWorldNrm.y) * (0.86 + 0.14 * snowNoise);
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.91, 0.95, 0.99), clamp(snowAmt, 0.0, 0.92));
-          diffuseColor.rgb *= mix(1.0, 0.82, uWetness * 0.55);`,
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.84, 0.89, 0.95), clamp(snowAmt, 0.0, 0.92));
+
+          // Dynamic rain puddle basins + capillary wet darkened rim
+          float pNoiseA = sin(vWorldPos.x * 0.21 + cos(vWorldPos.z * 0.17) * 1.8) * cos(vWorldPos.z * 0.23 - sin(vWorldPos.x * 0.15) * 1.6);
+          float pNoiseB = sin((vWorldPos.x + vWorldPos.z) * 0.43) * cos((vWorldPos.x - vWorldPos.z) * 0.39);
+          float puddleField = pNoiseA * 0.65 + pNoiseB * 0.35;
+          float flatGround = smoothstep(0.92, 0.985, vWorldNrm.y);
+          float aboveWater = smoothstep(0.35, 1.15, vWorldPos.y);
+          float notSnowOrDesert = (1.0 - dMask) * (1.0 - clamp(uSnowMix * 1.15, 0.0, 1.0));
+          float puddleThresh = mix(1.08, 0.14, uPuddleFill);
+          float puddleRaw = smoothstep(puddleThresh - 0.14, puddleThresh + 0.06, puddleField) * flatGround * aboveWater * notSnowOrDesert;
+          float puddleRim = smoothstep(puddleThresh - 0.30, puddleThresh - 0.02, puddleField) * (1.0 - puddleRaw) * flatGround * aboveWater * notSnowOrDesert * uPuddleFill;
+
+          diffuseColor.rgb *= mix(1.0, 0.68, uWetness * 0.65);
+          diffuseColor.rgb *= mix(1.0, 0.62, puddleRim * 0.88);
+          vec3 puddleWaterCol = mix(vec3(0.05, 0.07, 0.09), vec3(0.10, 0.14, 0.18), clamp(uDaylight, 0.0, 1.0));
+          diffuseColor.rgb = mix(diffuseColor.rgb, puddleWaterCol, puddleRaw * 0.76);`,
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          `#include <normal_fragment_maps>
+          #ifdef USE_MAP
+            if (puddleRaw < 0.85) {
+              vec2 relGrad = vec2(0.0);
+              float eps = 0.0045;
+              vec2 sUv = vWorldPos.xz * 0.23;
+              float hSoilC = dot(texture2D(map, sUv).rgb, vec3(0.3, 0.59, 0.11));
+              float hSoilX = dot(texture2D(map, sUv + vec2(eps, 0.0)).rgb, vec3(0.3, 0.59, 0.11));
+              float hSoilZ = dot(texture2D(map, sUv + vec2(0.0, eps)).rgb, vec3(0.3, 0.59, 0.11));
+              relGrad += vec2(hSoilC - hSoilX, hSoilC - hSoilZ) * 4.2 * (1.0 - mossPatch * 0.4);
+              if (rockMask > 0.04) {
+                vec2 rUv = vec2(vWorldPos.x * 0.11 + vWorldPos.z * 0.07, vWorldPos.y * 0.16);
+                float hRkC = dot(texture2D(uRockMap, rUv).rgb, vec3(0.3, 0.59, 0.11));
+                float hRkX = dot(texture2D(uRockMap, rUv + vec2(eps, 0.0)).rgb, vec3(0.3, 0.59, 0.11));
+                float hRkZ = dot(texture2D(uRockMap, rUv + vec2(0.0, eps)).rgb, vec3(0.3, 0.59, 0.11));
+                relGrad += vec2(hRkC - hRkX, hRkC - hRkZ) * 6.8 * rockMask;
+              }
+              if (plazaMask > 0.04) {
+                vec2 pUv = vWorldPos.xz * 0.22;
+                float hPlC = dot(texture2D(uPlazaMap, pUv).rgb, vec3(0.3, 0.59, 0.11));
+                float hPlX = dot(texture2D(uPlazaMap, pUv + vec2(eps, 0.0)).rgb, vec3(0.3, 0.59, 0.11));
+                float hPlZ = dot(texture2D(uPlazaMap, pUv + vec2(0.0, eps)).rgb, vec3(0.3, 0.59, 0.11));
+                relGrad += vec2(hPlC - hPlX, hPlC - hPlZ) * 6.2 * plazaMask;
+              }
+              if (sandMask > 0.04 || desertMask > 0.04) {
+                vec2 dUv = vWorldPos.xz * 0.24;
+                float hSdC = dot(texture2D(uSandMap, dUv).rgb, vec3(0.3, 0.59, 0.11));
+                float hSdX = dot(texture2D(uSandMap, dUv + vec2(eps, 0.0)).rgb, vec3(0.3, 0.59, 0.11));
+                float hSdZ = dot(texture2D(uSandMap, dUv + vec2(0.0, eps)).rgb, vec3(0.3, 0.59, 0.11));
+                relGrad += vec2(hSdC - hSdX, hSdC - hSdZ) * 4.8 * max(sandMask, desertMask);
+              }
+              vec3 reliefView = (viewMatrix * vec4(relGrad.x, 0.0, relGrad.y, 0.0)).xyz;
+              normal = normalize(normal + reliefView * (1.0 - puddleRaw));
+            }
+          #endif
+          if (puddleRaw > 0.02) {
+            vec3 flatWorldUp = (viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz;
+            vec2 pRip = tPuddleRippleSlope(vWorldPos.xz, uTime) * uRainRate;
+            vec3 ripView = (viewMatrix * vec4(pRip.x, 0.0, pRip.y, 0.0)).xyz;
+            normal = normalize(mix(normal, normalize(flatWorldUp + ripView), puddleRaw * 0.95));
+          }`,
         )
         .replace(
           '#include <roughnessmap_fragment>',
           `#include <roughnessmap_fragment>
-          roughnessFactor = mix(roughnessFactor, 0.3, uWetness * 0.65);`,
+          float microRough = tValueNoise(vWorldPos.xz * 1.7);
+          roughnessFactor = mix(0.96, 0.72, microRough * 0.65 + (1.0 - mossPatch) * 0.25);
+          roughnessFactor = mix(roughnessFactor, 0.22, uWetness * 0.72);
+          roughnessFactor = mix(roughnessFactor, 0.03, puddleRaw * 0.96);`,
+        )
+        .replace(
+          '#include <emissivemap_fragment>',
+          `#include <emissivemap_fragment>
+          if (puddleRaw > 0.02 || uWetness > 0.12) {
+            vec3 pViewD = normalize(cameraPosition - vWorldPos);
+            vec2 pRipVec = tPuddleRippleSlope(vWorldPos.xz, uTime) * uRainRate;
+            vec3 pWNormal = normalize(vec3(pRipVec.x, 1.0, pRipVec.y));
+            float pFresnel = pow(1.0 - max(dot(pViewD, pWNormal), 0.0), 3.0);
+            vec3 skyReflCol = mix(uSkyHorizon, uSkyTop, 0.45);
+            vec3 pCelDir = uDaylight > 0.25 ? uSunDir : uMoonDir;
+            vec3 pHalf = normalize(pCelDir + pViewD);
+            float pSpec = pow(max(dot(pWNormal, pHalf), 0.0), 92.0) * max(0.0, pCelDir.y);
+            vec3 pSpecCol = uDaylight > 0.25 ? vec3(1.0, 0.92, 0.76) : vec3(0.7, 0.82, 1.0);
+            float wetSheen = puddleRaw * (0.28 + 0.64 * pFresnel) + uWetness * (1.0 - puddleRaw) * pFresnel * 0.16;
+            totalEmissiveRadiance += skyReflCol * wetSheen * 0.56 + pSpecCol * pSpec * puddleRaw * (0.68 - uOvercast * 0.35);
+          }`,
         );
     };
     return mat;
@@ -802,32 +1409,32 @@ export function buildWorldEnvironment(
   const coarseMat = configureTerrainMaterial(true);
   disposables.push(terrainMat, coarseMat);
 
-  const cGrass = new THREE.Color('#7ca352');
-  const cLush = new THREE.Color('#97bc5e');
-  const cPineMoss = new THREE.Color('#5f8246');
-  const cBlossomMeadow = new THREE.Color('#8cb556');
-  const cSnowGround = new THREE.Color('#dce8f4');
-  const cSnowShade = new THREE.Color('#b6cce0');
-  const cGoldenSteppe = new THREE.Color('#bfa454');
-  const cGoldenWarm = new THREE.Color('#d2b969');
-  const cDesertSand = new THREE.Color('#e8c378');
-  const cDesertDune = new THREE.Color('#cf9f4e');
-  const cAshGround = new THREE.Color('#393742');
-  const cAshScorched = new THREE.Color('#25222b');
-  const cSwampMoss = new THREE.Color('#3f6b4e');
-  const cSwampDeep = new THREE.Color('#274736');
-  const cAutumnFloor = new THREE.Color('#9c6334');
-  const cAutumnWarm = new THREE.Color('#b87d3e');
-  const cBambooGround = new THREE.Color('#6ea34e');
-  const cBambooJade = new THREE.Color('#4f8b4a');
-  const cCrystalGround = new THREE.Color('#5a6a91');
-  const cCrystalSlate = new THREE.Color('#3f4c73');
-  const cHighlandStone = new THREE.Color('#6f6a7d');
-  const cHighlandMoss = new THREE.Color('#5d705c');
-  const cPlaza = new THREE.Color('#b6b0a4');
-  const cBank = new THREE.Color('#b8ad94');
-  const cRock = new THREE.Color('#888f96');
-  const cPeak = new THREE.Color('#d9e2ec');
+  const cGrass = new THREE.Color('#b6aa94');
+  const cLush = new THREE.Color('#9ca07b');
+  const cPineMoss = new THREE.Color('#7f856c');
+  const cBlossomMeadow = new THREE.Color('#9d9886');
+  const cSnowGround = new THREE.Color('#cedbe8');
+  const cSnowShade = new THREE.Color('#9db4ca');
+  const cGoldenSteppe = new THREE.Color('#ab8e4e');
+  const cGoldenWarm = new THREE.Color('#967a3e');
+  const cDesertSand = new THREE.Color('#c7a364');
+  const cDesertDune = new THREE.Color('#a87f3e');
+  const cAshGround = new THREE.Color('#34323c');
+  const cAshScorched = new THREE.Color('#201d26');
+  const cSwampMoss = new THREE.Color('#4d6b56');
+  const cSwampDeep = new THREE.Color('#2c4034');
+  const cAutumnFloor = new THREE.Color('#8f5a33');
+  const cAutumnWarm = new THREE.Color('#a66e38');
+  const cBambooGround = new THREE.Color('#768e5a');
+  const cBambooJade = new THREE.Color('#5a7550');
+  const cCrystalGround = new THREE.Color('#4f5e84');
+  const cCrystalSlate = new THREE.Color('#374366');
+  const cHighlandStone = new THREE.Color('#645f70');
+  const cHighlandMoss = new THREE.Color('#566654');
+  const cPlaza = new THREE.Color('#968f84');
+  const cBank = new THREE.Color('#8f826c');
+  const cRock = new THREE.Color('#6c727a');
+  const cPeak = new THREE.Color('#c2ccd6');
   const tmpCol = new THREE.Color();
 
   const colorVertex = (x: number, y: number, z: number) => {
@@ -885,7 +1492,7 @@ export function buildWorldEnvironment(
   };
 
   // 1a. Full 8096x16192 distant horizon valley base (cut out beneath high-res chunks & depressed across distant river corridor)
-  const coarseGeo = new THREE.PlaneGeometry(WORLD_SIZE_X + 240, WORLD_SIZE_Z + 240, 160, 280);
+  const coarseGeo = new THREE.PlaneGeometry(WORLD_SIZE_X + 240, WORLD_SIZE_Z + 240, 112, 180);
   coarseGeo.rotateX(-Math.PI / 2);
   const cPos = coarseGeo.attributes.position;
   const cCols = new Float32Array(cPos.count * 3);
@@ -911,8 +1518,8 @@ export function buildWorldEnvironment(
   group.add(coarseTerrain);
   disposables.push(coarseGeo);
 
-  // 1b. Pooled 5x5 High-Res Terrain Chunks (96m x 96m each: 2.0m desktop / 3.0m mobile precision for caves & riverbanks)
-  const chunkSegs = mobilePerf ? 32 : 48;
+  // 1b. Pooled 5x5 High-Res Terrain Chunks (96m x 96m each)
+  const chunkSegs = mobilePerf ? 28 : 36;
   interface TerrainChunkSlot {
     cx: number;
     cz: number;
@@ -977,8 +1584,8 @@ export function buildWorldEnvironment(
 
   // 2. Player-Following Dense River Water Strip (spreads shore-to-shore without gaps or terrain clipping)
   const RIVER_SPAN_Z = 480;
-  const riverSegX = 16;
-  const riverSegZ = 200;
+  const riverSegX = 12;
+  const riverSegZ = 140;
   const riverGeo = new THREE.PlaneGeometry(34, RIVER_SPAN_Z, riverSegX, riverSegZ);
   riverGeo.rotateX(-Math.PI / 2);
   const rPosAttr = riverGeo.attributes.position as THREE.BufferAttribute;
@@ -1015,23 +1622,29 @@ export function buildWorldEnvironment(
     uTime: { value: 0 },
     uWaveAmp: { value: 1.0 },
     uWaterState: { value: 0.0 },
+    uRainRate: { value: 0.0 },
+    uDaylight: { value: 1.0 },
+    uOvercast: { value: 0.0 },
     uFoamMap: { value: textures.waterFoam },
     uCausticsMap: { value: textures.waterCaustics },
     uSunDir: { value: new THREE.Vector3(-0.32, 0.46, -0.82).normalize() },
-    uWaterDeep: { value: new THREE.Color(0x0f3b76) },
-    uWaterShallow: { value: new THREE.Color(0x1f8fa8) },
+    uMoonDir: { value: new THREE.Vector3(0.32, -0.46, 0.82).normalize() },
+    uSkyTop: { value: skyMat.uniforms.uSkyTop.value },
+    uSkyHorizon: { value: skyMat.uniforms.uSkyHorizon.value },
+    uWaterDeep: { value: new THREE.Color(0x061626) },
+    uWaterShallow: { value: new THREE.Color(0x113646) },
   };
   const riverMat = new THREE.MeshStandardMaterial({
-    color: 0x1a5b9e,
-    emissive: 0x061c34,
-    emissiveIntensity: 0.28,
-    roughness: 0.12,
-    metalness: 0.28,
-    envMapIntensity: mobilePerf ? 1.0 : 1.5,
+    color: 0x0f304a,
+    emissive: 0x030c18,
+    emissiveIntensity: 0.22,
+    roughness: 0.06,
+    metalness: 0.42,
+    envMapIntensity: mobilePerf ? 1.25 : 1.9,
     normalMap: textures.waterRippleNormal,
-    normalScale: new THREE.Vector2(0.75, 0.75),
+    normalScale: new THREE.Vector2(1.22, 1.22),
     transparent: true,
-    opacity: 0.88,
+    opacity: 0.91,
     polygonOffset: true,
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
@@ -1041,9 +1654,15 @@ export function buildWorldEnvironment(
     shader.uniforms.uTime = waterUniforms.uTime;
     shader.uniforms.uWaveAmp = waterUniforms.uWaveAmp;
     shader.uniforms.uWaterState = waterUniforms.uWaterState;
+    shader.uniforms.uRainRate = waterUniforms.uRainRate;
+    shader.uniforms.uDaylight = waterUniforms.uDaylight;
+    shader.uniforms.uOvercast = waterUniforms.uOvercast;
     shader.uniforms.uFoamMap = waterUniforms.uFoamMap;
     shader.uniforms.uCausticsMap = waterUniforms.uCausticsMap;
     shader.uniforms.uSunDir = waterUniforms.uSunDir;
+    shader.uniforms.uMoonDir = waterUniforms.uMoonDir;
+    shader.uniforms.uSkyTop = waterUniforms.uSkyTop;
+    shader.uniforms.uSkyHorizon = waterUniforms.uSkyHorizon;
     shader.uniforms.uWaterDeep = waterUniforms.uWaterDeep;
     shader.uniforms.uWaterShallow = waterUniforms.uWaterShallow;
 
@@ -1054,13 +1673,42 @@ export function buildWorldEnvironment(
         `#include <begin_vertex>
         float w1 = sin(transformed.z * 0.55 + uTime * 2.2) * 0.024;
         float w2 = cos(transformed.x * 0.85 - uTime * 1.8 + transformed.z * 0.25) * 0.015;
-        transformed.y += (w1 + w2) * uWaveAmp;
+        float w3 = sin(transformed.x * 2.15 + transformed.z * 1.65 - uTime * 3.1) * 0.009;
+        transformed.y += (w1 + w2 + w3) * uWaveAmp;
         vWaterPos = transformed;
         vWaterUv = transformed.xz * 0.16;`,
       );
 
     shader.fragmentShader =
-      `uniform float uTime;\nuniform float uWaterState;\nuniform sampler2D uFoamMap;\nuniform sampler2D uCausticsMap;\nuniform vec3 uSunDir;\nuniform vec3 uWaterDeep;\nuniform vec3 uWaterShallow;\nvarying vec3 vWaterPos;\nvarying vec2 vWaterUv;\n` +
+      `uniform float uTime;\nuniform float uWaterState;\nuniform float uRainRate;\nuniform float uDaylight;\nuniform float uOvercast;\nuniform sampler2D uFoamMap;\nuniform sampler2D uCausticsMap;\nuniform vec3 uSunDir;\nuniform vec3 uMoonDir;\nuniform vec3 uSkyTop;\nuniform vec3 uSkyHorizon;\nuniform vec3 uWaterDeep;\nuniform vec3 uWaterShallow;\nvarying vec3 vWaterPos;\nvarying vec2 vWaterUv;\n
+      float wHash(vec2 p) {
+        p = fract(p * vec2(127.1, 311.7));
+        p += dot(p, p + 34.23);
+        return fract(p.x * p.y);
+      }
+      vec2 wRandomWavelets(vec2 xz, float t, float rainAmt) {
+        float a1 = xz.x * 2.9 + xz.y * 1.7 + t * 2.4 + sin(xz.y * 0.85 - t * 1.1) * 1.3;
+        float a2 = xz.x * -2.3 + xz.y * 3.5 - t * 2.9 + cos(xz.x * 1.05 + t * 1.3) * 1.2;
+        float a3 = xz.x * 4.8 - xz.y * 2.7 + t * 3.7;
+        vec2 slope = vec2(
+          cos(a1) * 0.11 - cos(a2) * 0.095 + cos(a3) * 0.065,
+          sin(a1) * 0.08 + cos(a2) * 0.115 - sin(a3) * 0.065
+        );
+        // Localized random micro-ripple rings popping across water tiles (amplified cleanly in rain)
+        vec2 cellPos = xz * mix(0.55, 1.05, rainAmt);
+        vec2 cid = floor(cellPos);
+        vec2 cf = fract(cellPos) - 0.5;
+        float rnd = wHash(cid);
+        vec2 dropOffset = (vec2(wHash(cid + 3.1), wHash(cid + 7.7)) - 0.5) * 0.42;
+        vec2 dVec = cf - dropOffset;
+        float dist = length(dVec);
+        float phase = fract(t * (0.28 + rnd * 0.18 + rainAmt * 0.72) + rnd * 6.2831);
+        float ringR = phase * 0.42;
+        float activeStep = step(mix(0.32, 0.12, rainAmt), rnd);
+        float ringBand = exp(-pow((dist - ringR) * 18.0, 2.0)) * (1.0 - phase) * activeStep;
+        vec2 ringSlope = (dist > 0.001 ? dVec / dist : vec2(0.0)) * sin((dist - ringR) * 42.0) * ringBand * (0.24 + rainAmt * 0.34);
+        return slope + ringSlope;
+      }\n` +
       shader.fragmentShader
         .replace(
           '#include <color_fragment>',
@@ -1088,7 +1736,7 @@ export function buildWorldEnvironment(
           baseCol = mix(baseCol, vec3(0.76, 0.89, 0.97), iceShelf);
 
           float causticsVis = (1.0 - iceMask * 0.7) * (1.0 - chopMask * 0.5);
-          baseCol += vec3(0.2, 0.44, 0.5) * causticsSample * (0.24 + 0.52 * shallowMask) * causticsVis;
+          baseCol += vec3(0.2, 0.44, 0.5) * causticsSample * (0.24 + 0.52 * shallowMask) * causticsVis * (0.35 + 0.65 * uDaylight);
 
           diffuseColor.rgb = mix(baseCol, vec3(0.93, 0.97, 1.0), clamp(shoreFoam + whitecaps, 0.0, 0.9));
           // Keep water opaque-translucent all the way under the bank; only fade at far hidden outer edge
@@ -1097,14 +1745,39 @@ export function buildWorldEnvironment(
           if (diffuseColor.a < 0.02) discard;`,
         )
         .replace(
+          '#include <normal_fragment_maps>',
+          `#include <normal_fragment_maps>
+          float wRippleScale = 1.0 - clamp(abs(uWaterState - 3.0), 0.0, 1.0) * 0.75;
+          vec2 wSlope = wRandomWavelets(vWaterPos.xz, uTime, uRainRate) * wRippleScale;
+          vec3 wViewSlope = (viewMatrix * vec4(wSlope.x, 0.0, wSlope.y, 0.0)).xyz;
+          normal = normalize(normal + wViewSlope);`,
+        )
+        .replace(
           '#include <emissivemap_fragment>',
           `#include <emissivemap_fragment>
           vec3 wViewDir = normalize(cameraPosition - vWaterPos);
-          float wFresnel = pow(1.0 - max(dot(wViewDir, vec3(0.0, 1.0, 0.0)), 0.0), 2.8);
+          vec2 wSparkSlope = wRandomWavelets(vWaterPos.xz, uTime, uRainRate);
+          vec3 rippleNrm = normalize(vec3(wSparkSlope.x * 1.15, 1.0, wSparkSlope.y * 1.15));
+          vec3 fineNrm = normalize(vec3(wSparkSlope.x * 2.1, 1.0, wSparkSlope.y * 2.1));
+          float wFresnel = pow(1.0 - max(dot(wViewDir, rippleNrm), 0.0), 2.5);
+          vec3 skyRefl = mix(uSkyHorizon, uSkyTop, 0.42);
+          float clearSky = 1.0 - uOvercast * 0.58;
+
+          // Solar shimmer reflection path across ripples
           vec3 halfSun = normalize(uSunDir + wViewDir);
-          float glint = pow(max(dot(vec3(0.0, 1.0, 0.0), halfSun), 0.0), 56.0);
-          float sparkle = pow(max(dot(normalize(vec3(sin(vWaterPos.x * 1.9 + uTime * 2.4) * 0.22, 1.0, cos(vWaterPos.z * 2.1 - uTime * 2.0) * 0.22)), halfSun), 0.0), 42.0);
-          totalEmissiveRadiance += vec3(0.26, 0.48, 0.68) * wFresnel * 0.52 + vec3(1.0, 0.94, 0.78) * (glint * 1.15 + sparkle * 0.6) * (1.0 - clamp(abs(uWaterState - 1.0), 0.0, 1.0) * 0.2);`,
+          float sunUp = smoothstep(-0.04, 0.2, uSunDir.y);
+          float sunGlint = pow(max(dot(rippleNrm, halfSun), 0.0), 46.0);
+          float sunSparkle = pow(max(dot(fineNrm, halfSun), 0.0), 92.0);
+          vec3 sunPath = vec3(1.0, 0.94, 0.80) * (sunGlint * 0.92 + sunSparkle * 1.05) * sunUp * clearSky;
+
+          // Silvery lunar shimmer reflection path at night
+          vec3 halfMoon = normalize(uMoonDir + wViewDir);
+          float moonUp = smoothstep(-0.04, 0.22, uMoonDir.y) * (1.0 - uDaylight * 0.72);
+          float moonGlint = pow(max(dot(rippleNrm, halfMoon), 0.0), 54.0);
+          float moonSparkle = pow(max(dot(fineNrm, halfMoon), 0.0), 98.0);
+          vec3 moonPath = vec3(0.72, 0.85, 1.0) * (moonGlint * 0.65 + moonSparkle * 0.78) * moonUp * clearSky;
+
+          totalEmissiveRadiance += skyRefl * wFresnel * 0.46 + (sunPath + moonPath) * (1.0 - clamp(abs(uWaterState - 1.0), 0.0, 1.0) * 0.15);`,
         );
   };
   const riverMesh = new THREE.Mesh(riverGeo, riverMat);
@@ -1118,13 +1791,91 @@ export function buildWorldEnvironment(
 
   const dummy = new THREE.Object3D();
 
-  // 3b. Village cobblestone plazas across all 7 settlements + crossroads signposts (NO pre-baked wilderness trails!)
+  // 3b. Village cobblestone plazas across all 7 settlements + normal map + wet puddle sheen
   const plazaGeo = new THREE.CylinderGeometry(20.5, 21.8, 0.14, 28);
   const plazaMat = new THREE.MeshStandardMaterial({
     map: textures.plazaCobble,
-    roughness: 0.92,
-    metalness: 0.04,
+    normalMap: textures.plazaNormal,
+    normalScale: new THREE.Vector2(1.38, 1.38),
+    roughnessMap: textures.plazaRoughness,
+    roughness: 0.88,
+    metalness: 0.05,
   });
+  plazaMat.customProgramCacheKey = () => 'plaza_puddle_v1';
+  plazaMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWetness = terrainUniforms.uWetness;
+    shader.uniforms.uPuddleFill = terrainUniforms.uPuddleFill;
+    shader.uniforms.uRainRate = terrainUniforms.uRainRate;
+    shader.uniforms.uDaylight = terrainUniforms.uDaylight;
+    shader.uniforms.uTime = terrainUniforms.uTime;
+    shader.uniforms.uSkyTop = terrainUniforms.uSkyTop;
+    shader.uniforms.uSkyHorizon = terrainUniforms.uSkyHorizon;
+    shader.uniforms.uSunDir = terrainUniforms.uSunDir;
+    shader.vertexShader =
+      `varying vec3 vPWorld;\n` +
+      shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>\nvPWorld = (modelMatrix * vec4(position, 1.0)).xyz;`,
+      );
+    shader.fragmentShader =
+      `uniform float uWetness;
+      uniform float uPuddleFill;
+      uniform float uRainRate;
+      uniform float uDaylight;
+      uniform float uTime;
+      uniform vec3 uSkyTop;
+      uniform vec3 uSkyHorizon;
+      uniform vec3 uSunDir;
+      varying vec3 vPWorld;
+      float pHash(vec2 p) { p = fract(p * vec2(127.1, 311.7)); p += dot(p, p + 34.23); return fract(p.x * p.y); }
+      vec2 pRipSlope(vec2 xz, float t) {
+        vec2 cp = xz * 1.25; vec2 cid = floor(cp); vec2 cf = fract(cp) - 0.5;
+        float rnd = pHash(cid);
+        vec2 dv = cf - (vec2(pHash(cid + 3.7), pHash(cid + 8.9)) - 0.5) * 0.45;
+        float dist = length(dv);
+        float ph = fract(t * (0.9 + rnd * 0.5) + rnd * 6.2831);
+        float rr = ph * 0.44;
+        float rb = exp(-pow((dist - rr) * 20.0, 2.0)) * (1.0 - ph) * step(0.2, rnd);
+        return (dist > 0.001 ? dv / dist : vec2(0.0)) * sin((dist - rr) * 46.0) * rb * 0.34;
+      }\n` +
+      shader.fragmentShader
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+          float pf = sin(vPWorld.x * 0.28 + cos(vPWorld.z * 0.22) * 1.6) * cos(vPWorld.z * 0.31 - sin(vPWorld.x * 0.19) * 1.5);
+          float pThresh = mix(1.06, 0.12, uPuddleFill);
+          float pPool = smoothstep(pThresh - 0.12, pThresh + 0.06, pf);
+          diffuseColor.rgb *= mix(1.0, 0.68, uWetness * 0.65);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.09, 0.13, 0.16), pPool * 0.68);`,
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          `#include <normal_fragment_maps>
+          if (pPool > 0.02) {
+            vec2 pr = pRipSlope(vPWorld.xz, uTime) * uRainRate;
+            vec3 flatUp = (viewMatrix * vec4(pr.x, 1.0, pr.y, 0.0)).xyz;
+            normal = normalize(mix(normal, normalize(flatUp), pPool * 0.95));
+          }`,
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+          roughnessFactor = mix(roughnessFactor, 0.24, uWetness * 0.72);
+          roughnessFactor = mix(roughnessFactor, 0.035, pPool * 0.95);`,
+        )
+        .replace(
+          '#include <emissivemap_fragment>',
+          `#include <emissivemap_fragment>
+          if (pPool > 0.02) {
+            vec3 vd = normalize(cameraPosition - vPWorld);
+            float fr = pow(1.0 - max(vd.y, 0.0), 2.8);
+            vec3 sRefl = mix(uSkyHorizon, uSkyTop, 0.45);
+            vec3 ph = normalize(uSunDir + vd);
+            float sp = pow(max(ph.y, 0.0), 86.0) * max(0.0, uSunDir.y);
+            totalEmissiveRadiance += sRefl * pPool * (0.28 + 0.6 * fr) * 0.52 + vec3(1.0, 0.95, 0.85) * sp * pPool * 0.55;
+          }`,
+        );
+  };
   for (const vSite of VILLAGE_SITES) {
     const plazaMesh = new THREE.Mesh(plazaGeo, plazaMat);
     plazaMesh.position.set(vSite.x, vSite.plazaY - 0.02, vSite.z);
@@ -1158,6 +1909,8 @@ export function buildWorldEnvironment(
   const trailGeo = new THREE.CylinderGeometry(0.96, 1.08, 0.06, 8);
   const trailMat = new THREE.MeshStandardMaterial({
     map: textures.wornTrailDirt,
+    normalMap: textures.trailNormal,
+    normalScale: new THREE.Vector2(1.25, 1.25),
     roughness: 0.96,
     metalness: 0.02,
   });
@@ -1195,45 +1948,49 @@ export function buildWorldEnvironment(
     shader.uniforms.uSeasonTint = sharedEnvUniforms.uSeasonTint;
     shader.uniforms.uSnowMix = sharedEnvUniforms.uSnowMix;
     shader.vertexShader =
-      `uniform float uTime;\nuniform vec3 uPlayerPos;\nvarying float vBladeH;\nvarying vec3 vBladeWorld;\n` +
+      `uniform float uTime;\nuniform vec3 uPlayerPos;\nvarying float vBladeH;\n` +
       shader.vertexShader.replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
         float hFac = clamp(position.y * 1.9, 0.0, 1.0);
         vBladeH = hFac;
-        #ifdef USE_INSTANCING
-          vec4 bladeWorldPos = instanceMatrix * vec4(transformed, 1.0);
-        #else
-          vec4 bladeWorldPos = modelMatrix * vec4(transformed, 1.0);
-        #endif
-        vBladeWorld = bladeWorldPos.xyz;
-        float gust = sin(bladeWorldPos.x * 0.24 + uTime * 2.15 + bladeWorldPos.z * 0.16) * 0.65
-                   + cos(bladeWorldPos.z * 0.31 - uTime * 1.65) * 0.35;
-        transformed.x += gust * 0.19 * hFac * hFac;
-        transformed.z += gust * 0.11 * hFac * hFac;
-        vec2 awayPlayer = bladeWorldPos.xz - uPlayerPos.xz;
-        float pDist = length(awayPlayer);
-        float footBend = smoothstep(1.32, 0.16, pDist) * hFac;
-        vec2 bendDir = pDist > 0.01 ? awayPlayer / pDist : vec2(1.0, 0.0);
-        transformed.xz += bendDir * footBend * 0.46;
-        transformed.y -= footBend * 0.12;`,
+        if (hFac > 0.02) {
+          #ifdef USE_INSTANCING
+            vec4 bladeWorldPos = instanceMatrix * vec4(transformed, 1.0);
+          #else
+            vec4 bladeWorldPos = modelMatrix * vec4(transformed, 1.0);
+          #endif
+          float gust = sin(bladeWorldPos.x * 0.24 + uTime * 2.15 + bladeWorldPos.z * 0.16) * 0.65
+                     + cos(bladeWorldPos.z * 0.31 - uTime * 1.65) * 0.35;
+          transformed.x += gust * 0.19 * hFac;
+          transformed.z += gust * 0.11 * hFac;
+          vec2 awayPlayer = bladeWorldPos.xz - uPlayerPos.xz;
+          float pDistSq = dot(awayPlayer, awayPlayer);
+          if (pDistSq < 1.8) {
+            float pDist = sqrt(pDistSq);
+            float footBend = smoothstep(1.32, 0.16, pDist) * hFac;
+            vec2 bendDir = pDist > 0.01 ? awayPlayer / pDist : vec2(1.0, 0.0);
+            transformed.xz += bendDir * footBend * 0.46;
+            transformed.y -= footBend * 0.12;
+          }
+        }`,
       );
     shader.fragmentShader =
-      `uniform vec3 uSeasonTint;\nuniform float uSnowMix;\nuniform vec3 uSunDir;\nvarying float vBladeH;\nvarying vec3 vBladeWorld;\n` +
+      `uniform vec3 uSeasonTint;\nuniform float uSnowMix;\nvarying float vBladeH;\n` +
       shader.fragmentShader.replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-        diffuseColor.rgb *= mix(vec3(1.0), uSeasonTint, 0.78);
-        vec3 sunView = normalize(cameraPosition - vBladeWorld);
-        float backSun = pow(max(dot(sunView, -uSunDir), 0.0), 3.0);
-        diffuseColor.rgb += vec3(0.09, 0.13, 0.025) * vBladeH * (0.45 + 0.9 * backSun) * (1.0 - uSnowMix * 0.85);
-        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.88, 0.93, 0.98), uSnowMix * 0.62);`,
+        float rootAo = mix(0.58, 1.04, smoothstep(0.0, 0.42, vBladeH));
+        diffuseColor.rgb *= mix(vec3(1.0), uSeasonTint, 0.72) * rootAo;
+        diffuseColor.rgb += vec3(0.025, 0.036, 0.012) * vBladeH * (1.0 - uSnowMix * 0.85);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.80, 0.86, 0.92), uSnowMix * 0.62);`,
       );
   };
-  disposables.push(tuftGeo, grassMat);
+  const farTuftGeo = buildFarGrassTuftGeometry();
+  disposables.push(tuftGeo, farTuftGeo, grassMat);
 
-  // 4b. Ultra-Dense Near-Field 30m Grass Carpet (tiled Float32 cache eliminates movement frame stutters!)
-  const NEAR_GRASS_MAX = mobilePerf ? 3600 : 8800;
+  // 4b. Extended Multi-Ring Grass Carpet (near dense carpet + far broad outer grass belt matching puddle range)
+  const NEAR_GRASS_MAX = mobilePerf ? 5600 : 14800;
   const nearGrassInst = new THREE.InstancedMesh(tuftGeo, grassMat, NEAR_GRASS_MAX);
   nearGrassInst.receiveShadow = false;
   nearGrassInst.castShadow = false;
@@ -1245,6 +2002,18 @@ export function buildWorldEnvironment(
   group.add(nearGrassInst);
   disposables.push(nearGrassInst);
 
+  const FAR_GRASS_MAX = mobilePerf ? 3400 : 8800;
+  const farGrassInst = new THREE.InstancedMesh(farTuftGeo, grassMat, FAR_GRASS_MAX);
+  farGrassInst.receiveShadow = false;
+  farGrassInst.castShadow = false;
+  farGrassInst.frustumCulled = false;
+  farGrassInst.matrixAutoUpdate = false;
+  farGrassInst.updateMatrix();
+  farGrassInst.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(FAR_GRASS_MAX * 3), 3);
+  farGrassInst.count = 0;
+  group.add(farGrassInst);
+  disposables.push(farGrassInst);
+
   interface NearGrassTile {
     count: number;
     wx: Float32Array;
@@ -1254,6 +2023,7 @@ export function buildWorldEnvironment(
   }
   const GRASS_TILE_DIM = 8;
   const nearGrassTileCache = new Map<number, NearGrassTile>();
+  const farGrassTileCache = new Map<number, NearGrassTile>();
   const nearCol = new THREE.Color();
   let buildExclusionZones: { x: number; z: number; halfW: number; halfD: number; cos: number; sin: number }[] = [];
   const isInsidePlayerBuild = (wx: number, wz: number): boolean => {
@@ -1269,12 +2039,39 @@ export function buildWorldEnvironment(
     return false;
   };
 
-  const grassStep = mobilePerf ? 1.15 : 0.88;
-  let grassRadius = mobilePerf ? 25.5 : 29.5;
+  const grassStep = mobilePerf ? 0.90 : 0.68;
+  let grassRadius =
+    perfTier === 'low'
+      ? 17.0
+      : perfTier === 'medium'
+        ? 24.0
+        : mobilePerf
+          ? 25.0
+          : perfTier === 'ultra'
+            ? 41.0
+            : 34.0;
   let grassRadiusSq = grassRadius * grassRadius;
-  let grassFadeStart = grassRadius - 6.5;
+  let grassFadeStart = Math.max(5, grassRadius - 7.5);
   let grassFadeStartSq = grassFadeStart * grassFadeStart;
-  let grassFadeSpan = grassRadius - grassFadeStart;
+  let grassFadeSpan = Math.max(1, grassRadius - grassFadeStart);
+
+  const farGrassStep = mobilePerf ? 2.15 : 1.75;
+  let farGrassRadius =
+    perfTier === 'low'
+      ? 42.0
+      : perfTier === 'medium'
+        ? 58.0
+        : mobilePerf
+          ? 56.0
+          : perfTier === 'ultra'
+            ? 96.0
+            : 80.0;
+  let farGrassRadiusSq = farGrassRadius * farGrassRadius;
+  let farGrassInner = Math.max(8, grassRadius - 4.5);
+  let farGrassInnerSq = farGrassInner * farGrassInner;
+  let farGrassFadeStart = Math.max(18, farGrassRadius - 18.0);
+  let farGrassFadeStartSq = farGrassFadeStart * farGrassFadeStart;
+  let farGrassFadeSpan = Math.max(1, farGrassRadius - farGrassFadeStart);
   const arenaExcludeSq = (FINAL_ARENA_RADIUS + 2) * (FINAL_ARENA_RADIUS + 2);
 
   const tmpTileWx = new Float32Array(GRASS_TILE_DIM * GRASS_TILE_DIM);
@@ -1282,7 +2079,7 @@ export function buildWorldEnvironment(
   const tmpTileMat = new Float32Array(GRASS_TILE_DIM * GRASS_TILE_DIM * 16);
   const tmpTileCol = new Float32Array(GRASS_TILE_DIM * GRASS_TILE_DIM * 3);
 
-  let grassDensityScale = 1.0;
+  let grassDensityScale = Math.max(0.2, Math.min(1.0, options.initialGrassDensity ?? 0.75));
 
   const buildNearGrassTile = (tx: number, tz: number): NearGrassTile => {
     const startIx = tx * GRASS_TILE_DIM;
@@ -1317,7 +2114,7 @@ export function buildWorldEnvironment(
         if (trampledCellSet.has(packTrailKey(qx, qz))) continue;
 
         const y = groundHeightAt(wx, wz);
-        if (y < WATER_LEVEL + 0.25 || y > 8.4) continue;
+        if (y < WATER_LEVEL + 0.25 || y > 14.5) continue;
         const biome = biomeAt(wx, wz);
         if (biome === 'desert' && r1 < 0.94) continue;
         if (biome === 'ashlands' && r1 < 0.82) continue;
@@ -1352,26 +2149,26 @@ export function buildWorldEnvironment(
         tmpTileMat.set(dummy.matrix.elements, cnt * 16);
 
         if (biome === 'desert') {
-          nearCol.setHSL(0.11 + (r1 - 0.5) * 0.03, 0.45 + r2 * 0.12, 0.5 + r3 * 0.12);
+          nearCol.setHSL(0.11 + (r1 - 0.5) * 0.03, 0.36 + r2 * 0.10, 0.40 + r3 * 0.10);
         } else if (biome === 'golden_steppe') {
-          nearCol.setHSL(0.115 + (r1 - 0.5) * 0.035, 0.52 + r2 * 0.15, 0.44 + r3 * 0.14);
+          nearCol.setHSL(0.11 + (r1 - 0.5) * 0.035, 0.42 + r2 * 0.12, 0.34 + r3 * 0.12);
         } else if (biome === 'snow_peaks') {
-          nearCol.setHSL(0.46 + (r1 - 0.5) * 0.04, 0.18 + r2 * 0.1, 0.68 + r3 * 0.14);
+          nearCol.setHSL(0.46 + (r1 - 0.5) * 0.04, 0.14 + r2 * 0.08, 0.56 + r3 * 0.12);
         } else if (biome === 'ashlands') {
-          nearCol.setHSL(0.06, 0.16, 0.22 + r3 * 0.1);
+          nearCol.setHSL(0.06, 0.12, 0.18 + r3 * 0.08);
         } else if (biome === 'mystic_swamp') {
-          nearCol.setHSL(0.36 + (r1 - 0.5) * 0.05, 0.34 + r2 * 0.14, 0.28 + r3 * 0.12);
+          nearCol.setHSL(0.34 + (r1 - 0.5) * 0.05, 0.26 + r2 * 0.12, 0.22 + r3 * 0.10);
         } else if (biome === 'autumn_woods') {
-          nearCol.setHSL(0.09 + (r1 - 0.5) * 0.04, 0.48 + r2 * 0.15, 0.38 + r3 * 0.14);
+          nearCol.setHSL(0.09 + (r1 - 0.5) * 0.04, 0.40 + r2 * 0.12, 0.30 + r3 * 0.12);
         } else if (biome === 'bamboo_grove') {
-          nearCol.setHSL(0.28 + (r1 - 0.5) * 0.04, 0.52 + r2 * 0.14, 0.36 + r3 * 0.14);
+          nearCol.setHSL(0.26 + (r1 - 0.5) * 0.04, 0.38 + r2 * 0.12, 0.27 + r3 * 0.10);
         } else if (biome === 'crystal_canyon') {
-          nearCol.setHSL(0.55 + (r1 - 0.5) * 0.05, 0.32 + r2 * 0.14, 0.42 + r3 * 0.14);
+          nearCol.setHSL(0.55 + (r1 - 0.5) * 0.05, 0.24 + r2 * 0.12, 0.32 + r3 * 0.12);
         } else if (biome === 'ancient_highlands') {
-          nearCol.setHSL(0.32 + (r1 - 0.5) * 0.05, 0.24 + r2 * 0.12, 0.35 + r3 * 0.12);
+          nearCol.setHSL(0.30 + (r1 - 0.5) * 0.05, 0.18 + r2 * 0.10, 0.26 + r3 * 0.10);
         } else {
-          const hueShift = biome === 'pine_forest' ? 0.27 : biome === 'blossom_grove' ? 0.23 : 0.245;
-          nearCol.setHSL(hueShift + (r1 - 0.5) * 0.045, 0.46 + r2 * 0.16, 0.36 + r3 * 0.14);
+          const hueShift = biome === 'pine_forest' ? 0.27 : biome === 'blossom_grove' ? 0.22 : 0.235;
+          nearCol.setHSL(hueShift + (r1 - 0.5) * 0.05, 0.32 + r2 * 0.12, 0.26 + r3 * 0.12);
         }
         const ci = cnt * 3;
         tmpTileCol[ci] = nearCol.r;
@@ -1388,8 +2185,8 @@ export function buildWorldEnvironment(
       matrices: tmpTileMat.slice(0, cnt * 16),
       colors: tmpTileCol.slice(0, cnt * 3),
     };
-    if (nearGrassTileCache.size > 320) {
-      let removeCount = 64;
+    if (nearGrassTileCache.size > 460) {
+      let removeCount = 96;
       for (const k of nearGrassTileCache.keys()) {
         nearGrassTileCache.delete(k);
         if (--removeCount <= 0) break;
@@ -1402,6 +2199,8 @@ export function buildWorldEnvironment(
 
   let lastNearGrassX = 999999;
   let lastNearGrassZ = 999999;
+  let lastFarGrassX = 999999;
+  let lastFarGrassZ = 999999;
   const updateNearGrass = (px: number, pz: number, force = false) => {
     const mdx = px - lastNearGrassX;
     const mdz = pz - lastNearGrassZ;
@@ -1490,6 +2289,197 @@ export function buildWorldEnvironment(
     nearGrassInst.count = count;
     nearGrassInst.instanceMatrix.needsUpdate = true;
     if (nearGrassInst.instanceColor) nearGrassInst.instanceColor.needsUpdate = true;
+
+    const fdx = px - lastFarGrassX;
+    const fdz = pz - lastFarGrassZ;
+    if (!force && fdx * fdx + fdz * fdz < 5.2 * 5.2) return;
+    lastFarGrassX = px;
+    lastFarGrassZ = pz;
+
+    // Far-field grass outer belt (grassRadius - 4.5 .. farGrassRadius up to 80-96m)
+    const buildFarGrassTile = (tx: number, tz: number): NearGrassTile => {
+      const startIx = tx * GRASS_TILE_DIM;
+      const startIz = tz * GRASS_TILE_DIM;
+      let cnt = 0;
+
+      for (let dz = 0; dz < GRASS_TILE_DIM; dz++) {
+        const iz = startIz + dz;
+        for (let dx = 0; dx < GRASS_TILE_DIM; dx++) {
+          const ix = startIx + dx;
+          const h1 = Math.sin(ix * 173.1 + iz * 257.9 + worldSeed * 0.017) * 43758.5453;
+          const r1 = h1 - Math.floor(h1);
+          const h2 = Math.sin(ix * 313.7 + iz * 149.3) * 43758.5453;
+          const r2 = h2 - Math.floor(h2);
+
+          const wx = (ix + 0.14 + r1 * 0.72) * farGrassStep;
+          const wz = (iz + 0.14 + r2 * 0.72) * farGrassStep;
+
+          if (Math.abs(wx) > WORLD_HALF_X - 8 || Math.abs(wz) > WORLD_HALF_Z - 8) continue;
+          if (Math.abs(wx - riverCenterX(wz)) - riverHalfWidthAt(wz) < 1.0) continue;
+          if (nearAnyCabin(wx, wz, 6.6)) continue;
+          if (nearAnyCave(wx, wz, 12.2)) continue;
+          if (nearAnyDungeon(wx, wz, 9.0)) continue;
+          if (villagePlazaFactorAt(wx, wz) > 0.12) continue;
+          if (isInsidePlayerBuild(wx, wz)) continue;
+          const adx = wx - FINAL_ARENA_X;
+          const adz = wz - FINAL_ARENA_Z;
+          if (adx * adx + adz * adz < arenaExcludeSq) continue;
+
+          const qx = Math.round(wx / 2) * 2;
+          const qz = Math.round(wz / 2) * 2;
+          if (trampledCellSet.has(packTrailKey(qx, qz))) continue;
+
+          const y = groundHeightAt(wx, wz);
+          if (y < WATER_LEVEL + 0.25 || y > 14.5) continue;
+          const biome = biomeAt(wx, wz);
+          if (biome === 'desert' && r1 < 0.94) continue;
+          if (biome === 'ashlands' && r1 < 0.84) continue;
+          if (biome === 'mountain' && r1 < 0.55) continue;
+          if (biome === 'snow_peaks' && r1 < 0.45) continue;
+
+          const h3 = Math.sin(ix * 419.2 + iz * 97.4) * 43758.5453;
+          const r3 = h3 - Math.floor(h3);
+          const biomeScale =
+            biome === 'meadow'
+              ? 1.18
+              : biome === 'pine_forest'
+                ? 0.9
+                : biome === 'golden_steppe'
+                  ? 1.24
+                  : biome === 'desert'
+                    ? 0.78
+                    : 1.04;
+          const sc = (1.15 + r3 * 0.65) * biomeScale;
+
+          dummy.position.set(wx, y - 0.05, wz);
+          dummy.rotation.set((r1 - 0.5) * 0.14, r2 * Math.PI * 2, (r3 - 0.5) * 0.14);
+          dummy.scale.set(sc * 1.15, sc * (0.9 + r1 * 0.45), sc * 1.15);
+          dummy.updateMatrix();
+
+          tmpTileWx[cnt] = wx;
+          tmpTileWz[cnt] = wz;
+          tmpTileMat.set(dummy.matrix.elements, cnt * 16);
+
+          if (biome === 'desert') {
+            nearCol.setHSL(0.11 + (r1 - 0.5) * 0.03, 0.36 + r2 * 0.1, 0.4 + r3 * 0.1);
+          } else if (biome === 'golden_steppe') {
+            nearCol.setHSL(0.11 + (r1 - 0.5) * 0.035, 0.42 + r2 * 0.12, 0.34 + r3 * 0.12);
+          } else if (biome === 'snow_peaks') {
+            nearCol.setHSL(0.46 + (r1 - 0.5) * 0.04, 0.14 + r2 * 0.08, 0.56 + r3 * 0.12);
+          } else if (biome === 'ashlands') {
+            nearCol.setHSL(0.06, 0.12, 0.18 + r3 * 0.08);
+          } else if (biome === 'mystic_swamp') {
+            nearCol.setHSL(0.34 + (r1 - 0.5) * 0.05, 0.26 + r2 * 0.12, 0.22 + r3 * 0.1);
+          } else if (biome === 'autumn_woods') {
+            nearCol.setHSL(0.09 + (r1 - 0.5) * 0.04, 0.4 + r2 * 0.12, 0.3 + r3 * 0.12);
+          } else if (biome === 'bamboo_grove') {
+            nearCol.setHSL(0.26 + (r1 - 0.5) * 0.04, 0.38 + r2 * 0.12, 0.27 + r3 * 0.1);
+          } else if (biome === 'crystal_canyon') {
+            nearCol.setHSL(0.55 + (r1 - 0.5) * 0.05, 0.24 + r2 * 0.12, 0.32 + r3 * 0.12);
+          } else if (biome === 'ancient_highlands') {
+            nearCol.setHSL(0.3 + (r1 - 0.5) * 0.05, 0.18 + r2 * 0.1, 0.26 + r3 * 0.1);
+          } else {
+            const hueShift = biome === 'pine_forest' ? 0.27 : biome === 'blossom_grove' ? 0.22 : 0.235;
+            nearCol.setHSL(hueShift + (r1 - 0.5) * 0.05, 0.32 + r2 * 0.12, 0.26 + r3 * 0.12);
+          }
+          const ci = cnt * 3;
+          tmpTileCol[ci] = nearCol.r;
+          tmpTileCol[ci + 1] = nearCol.g;
+          tmpTileCol[ci + 2] = nearCol.b;
+          cnt++;
+        }
+      }
+
+      const tile: NearGrassTile = {
+        count: cnt,
+        wx: tmpTileWx.slice(0, cnt),
+        wz: tmpTileWz.slice(0, cnt),
+        matrices: tmpTileMat.slice(0, cnt * 16),
+        colors: tmpTileCol.slice(0, cnt * 3),
+      };
+      if (farGrassTileCache.size > 520) {
+        let removeCount = 110;
+        for (const k of farGrassTileCache.keys()) {
+          farGrassTileCache.delete(k);
+          if (--removeCount <= 0) break;
+        }
+      }
+      const key = (tx + 16384) * 32768 + (tz + 16384);
+      farGrassTileCache.set(key, tile);
+      return tile;
+    };
+
+    const fgxMin = Math.floor((px - farGrassRadius) / farGrassStep);
+    const fgxMax = Math.ceil((px + farGrassRadius) / farGrassStep);
+    const fgzMin = Math.floor((pz - farGrassRadius) / farGrassStep);
+    const fgzMax = Math.ceil((pz + farGrassRadius) / farGrassStep);
+
+    const ftxMin = Math.floor(fgxMin / GRASS_TILE_DIM);
+    const ftxMax = Math.floor(fgxMax / GRASS_TILE_DIM);
+    const ftzMin = Math.floor(fgzMin / GRASS_TILE_DIM);
+    const ftzMax = Math.floor(fgzMax / GRASS_TILE_DIM);
+
+    const farMatArr = farGrassInst.instanceMatrix.array as Float32Array;
+    const farColArr = (farGrassInst.instanceColor as THREE.InstancedBufferAttribute).array as Float32Array;
+    let farCount = 0;
+
+    for (let tz = ftzMin; tz <= ftzMax && farCount < FAR_GRASS_MAX; tz++) {
+      for (let tx = ftxMin; tx <= ftxMax && farCount < FAR_GRASS_MAX; tx++) {
+        const key = (tx + 16384) * 32768 + (tz + 16384);
+        const tile = farGrassTileCache.get(key) ?? buildFarGrassTile(tx, tz);
+        const tCount = tile.count;
+        if (tCount === 0) continue;
+
+        const tWx = tile.wx;
+        const tWz = tile.wz;
+        const tMat = tile.matrices;
+        const tCol = tile.colors;
+
+        for (let k = 0; k < tCount && farCount < FAR_GRASS_MAX; k += densityStep) {
+          if (densityMod < 99 && (k % 4) === densityMod) continue;
+          const ddx = tWx[k] - px;
+          const ddz = tWz[k] - pz;
+          const dSq = ddx * ddx + ddz * ddz;
+          if (dSq < farGrassInnerSq || dSq > farGrassRadiusSq) continue;
+
+          const srcM = k * 16;
+          const dstM = farCount * 16;
+          if (dSq > farGrassFadeStartSq) {
+            const dist = Math.sqrt(dSq);
+            const edgeFade = Math.max(0.08, 1 - (dist - farGrassFadeStart) / farGrassFadeSpan);
+            farMatArr[dstM] = tMat[srcM] * edgeFade;
+            farMatArr[dstM + 1] = tMat[srcM + 1] * edgeFade;
+            farMatArr[dstM + 2] = tMat[srcM + 2] * edgeFade;
+            farMatArr[dstM + 3] = 0;
+            farMatArr[dstM + 4] = tMat[srcM + 4] * edgeFade;
+            farMatArr[dstM + 5] = tMat[srcM + 5] * edgeFade;
+            farMatArr[dstM + 6] = tMat[srcM + 6] * edgeFade;
+            farMatArr[dstM + 7] = 0;
+            farMatArr[dstM + 8] = tMat[srcM + 8] * edgeFade;
+            farMatArr[dstM + 9] = tMat[srcM + 9] * edgeFade;
+            farMatArr[dstM + 10] = tMat[srcM + 10] * edgeFade;
+            farMatArr[dstM + 11] = 0;
+            farMatArr[dstM + 12] = tMat[srcM + 12];
+            farMatArr[dstM + 13] = tMat[srcM + 13];
+            farMatArr[dstM + 14] = tMat[srcM + 14];
+            farMatArr[dstM + 15] = 1;
+          } else {
+            farMatArr.set(tMat.subarray(srcM, srcM + 16), dstM);
+          }
+
+          const srcC = k * 3;
+          const dstC = farCount * 3;
+          farColArr[dstC] = tCol[srcC];
+          farColArr[dstC + 1] = tCol[srcC + 1];
+          farColArr[dstC + 2] = tCol[srcC + 2];
+          farCount++;
+        }
+      }
+    }
+
+    farGrassInst.count = farCount;
+    farGrassInst.instanceMatrix.needsUpdate = true;
+    if (farGrassInst.instanceColor) farGrassInst.instanceColor.needsUpdate = true;
   };
 
   const updateTrailOverlay = (cells: TrailCellPoint[]) => {
@@ -1508,8 +2498,11 @@ export function buildWorldEnvironment(
     }
     trailInst.count = count;
     trailInst.instanceMatrix.needsUpdate = true;
-    trailInst.computeBoundingSphere();
+    if (count > 0) {
+      trailInst.computeBoundingSphere();
+    }
     nearGrassTileCache.clear();
+    farGrassTileCache.clear();
   };
 
   const flowerGeo = buildCrossedCardGeometry(1.0, 0.88);
@@ -1563,7 +2556,13 @@ export function buildWorldEnvironment(
   disposables.push(bushGeo, bushMat);
 
   const { woodGeo, canopyGeo } = buildRealisticTreeGeometries();
-  const trunkMat = new THREE.MeshLambertMaterial({ map: textures.treeBark });
+  const trunkMat = new THREE.MeshStandardMaterial({
+    map: textures.treeBark,
+    normalMap: textures.barkNormal,
+    normalScale: new THREE.Vector2(1.38, 1.38),
+    roughness: 0.88,
+    metalness: 0.02,
+  });
   const { pineWoodGeo, pineCanopyGeo } = buildPineTreeGeometries();
 
   const makeCanopyMaterial = (tex: THREE.CanvasTexture, seasonalDeciduous: boolean) => {
@@ -1592,8 +2591,8 @@ export function buildWorldEnvironment(
           shader.fragmentShader.replace(
             '#include <color_fragment>',
             `#include <color_fragment>
-            diffuseColor.rgb *= mix(vec3(1.0), uSeasonTint, 0.65);
-            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.86, 0.91, 0.97), uSnowMix * 0.52);`,
+            diffuseColor.rgb *= mix(vec3(1.0), uSeasonTint, 0.65) * vec3(0.78, 0.79, 0.74);
+            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.78, 0.84, 0.90), uSnowMix * 0.52);`,
           );
       } else {
         shader.fragmentShader =
@@ -1601,7 +2600,8 @@ export function buildWorldEnvironment(
           shader.fragmentShader.replace(
             '#include <color_fragment>',
             `#include <color_fragment>
-            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.86, 0.91, 0.97), uSnowMix * 0.4);`,
+            diffuseColor.rgb *= vec3(0.82, 0.82, 0.80);
+            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.78, 0.84, 0.90), uSnowMix * 0.4);`,
           );
       }
     };
@@ -1613,7 +2613,7 @@ export function buildWorldEnvironment(
   const blossomCanopyMat = makeCanopyMaterial(textures.blossomLeafCluster, false);
   const pineCanopyMat = new THREE.MeshLambertMaterial({
     map: textures.pineNeedle,
-    alphaTest: 0.28,
+    alphaTest: 0.22,
     side: THREE.DoubleSide,
     vertexColors: true,
   });
@@ -1626,7 +2626,7 @@ export function buildWorldEnvironment(
         '#include <begin_vertex>',
         `#include <begin_vertex>
         vPineUp = clamp(normal.y, 0.0, 1.0);
-        float sway = max(0.0, (position.y - 2.5) * 0.028);
+        float sway = max(0.0, (position.y - 2.2) * 0.026);
         transformed.x += sin(uTime * 1.15 + float(gl_InstanceID) * 0.7 + position.y * 0.35) * sway;
         transformed.z += cos(uTime * 0.95 + float(gl_InstanceID) * 0.5 + position.y * 0.3) * sway * 0.75;`,
       );
@@ -1635,8 +2635,9 @@ export function buildWorldEnvironment(
       shader.fragmentShader.replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-        float snowCap = uSnowMix * smoothstep(0.18, 0.72, vPineUp);
-        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.89, 0.94, 0.99), clamp(snowCap * 0.65, 0.0, 0.75));`,
+        diffuseColor.rgb *= vec3(0.80, 0.86, 0.78);
+        float snowCap = uSnowMix * smoothstep(0.16, 0.70, vPineUp);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.82, 0.88, 0.94), clamp(snowCap * 0.65, 0.0, 0.75));`,
       );
   };
   disposables.push(
@@ -1654,9 +2655,12 @@ export function buildWorldEnvironment(
   const rockGeo = new THREE.DodecahedronGeometry(0.95, 0);
   const rockMat = new THREE.MeshStandardMaterial({
     map: textures.stoneBlock,
+    normalMap: textures.stoneBlockNormal,
+    normalScale: new THREE.Vector2(1.42, 1.42),
+    roughnessMap: textures.stoneBlockRoughness,
     color: 0xa8a29e,
     roughness: 0.9,
-    metalness: 0.05,
+    metalness: 0.06,
   });
   const stumpGeo = new THREE.CylinderGeometry(0.32, 0.48, 0.72, 7);
   stumpGeo.translate(0, 0.36, 0);
@@ -1726,7 +2730,7 @@ export function buildWorldEnvironment(
   >();
   const growingTrees: { rec: TreeInstanceRecord; progress: number }[] = [];
   const treeShakes: { rec: TreeInstanceRecord; timer: number; dirX: number; dirZ: number }[] = [];
-  let floraRadius = mobilePerf ? 1 : 2;
+  let floraRadius = (perfTier === 'high' || perfTier === 'ultra') && !mobilePerf ? 2 : 1;
   let envElapsedSec = 0;
   const gColor = new THREE.Color();
   const m4 = new THREE.Matrix4();
@@ -1744,7 +2748,7 @@ export function buildWorldEnvironment(
     sg.rotation.y = rotY;
     sg.scale.setScalar(scale * 0.92);
     const barkMesh = new THREE.Mesh(stumpGeo, trunkMat);
-    barkMesh.castShadow = !mobilePerf;
+    barkMesh.castShadow = false;
     barkMesh.receiveShadow = true;
     const capMesh = new THREE.Mesh(stumpCapGeo, stumpCapMat);
     capMesh.receiveShadow = true;
@@ -1772,8 +2776,8 @@ export function buildWorldEnvironment(
       minZ > WORLD_HALF_Z;
 
     if (!outOfWorld) {
-      // A. Meadow & Forest Grass Tufts (zero-GC typed array buffers, tuned per 96m chunk)
-      const grassTarget = Math.round((mobilePerf ? 1500 : 2000) * grassDensityScale);
+      // A. Meadow & Forest Grass Tufts (zero-GC typed array buffers, extended chunk coverage)
+      const grassTarget = Math.round((mobilePerf ? 1050 : 1850) * grassDensityScale);
       const grassMatrices = new Float32Array(grassTarget * 16);
       const grassColors = new Float32Array(grassTarget * 3);
       let grassCount = 0;
@@ -1788,7 +2792,7 @@ export function buildWorldEnvironment(
         if (villagePlazaFactorAt(x, z) > 0.12) continue;
         if (isInsidePlayerBuild(x, z)) continue;
         const y = groundHeightAt(x, z);
-        if (y < WATER_LEVEL + 0.28 || y > 8.6) continue;
+        if (y < WATER_LEVEL + 0.28 || y > 14.5) continue;
         const biome = biomeAt(x, z);
         if (biome === 'desert' && rand() < 0.94) continue;
         if (biome === 'ashlands' && rand() < 0.84) continue;
@@ -1817,26 +2821,26 @@ export function buildWorldEnvironment(
         grassMatrices.set(dummy.matrix.elements, grassCount * 16);
 
         if (biome === 'desert') {
-          gColor.setHSL(0.11 + (rand() - 0.5) * 0.03, 0.45 + rand() * 0.12, 0.5 + rand() * 0.12);
+          gColor.setHSL(0.11 + (rand() - 0.5) * 0.03, 0.36 + rand() * 0.10, 0.40 + rand() * 0.10);
         } else if (biome === 'golden_steppe') {
-          gColor.setHSL(0.115 + (rand() - 0.5) * 0.04, 0.52 + rand() * 0.14, 0.44 + rand() * 0.14);
+          gColor.setHSL(0.11 + (rand() - 0.5) * 0.04, 0.42 + rand() * 0.12, 0.34 + rand() * 0.12);
         } else if (biome === 'snow_peaks') {
-          gColor.setHSL(0.46 + (rand() - 0.5) * 0.04, 0.18 + rand() * 0.1, 0.68 + rand() * 0.14);
+          gColor.setHSL(0.46 + (rand() - 0.5) * 0.04, 0.14 + rand() * 0.08, 0.56 + rand() * 0.12);
         } else if (biome === 'ashlands') {
-          gColor.setHSL(0.06, 0.15, 0.22 + rand() * 0.1);
+          gColor.setHSL(0.06, 0.12, 0.18 + rand() * 0.08);
         } else if (biome === 'mystic_swamp') {
-          gColor.setHSL(0.36 + (rand() - 0.5) * 0.05, 0.34 + rand() * 0.14, 0.28 + rand() * 0.12);
+          gColor.setHSL(0.34 + (rand() - 0.5) * 0.05, 0.26 + rand() * 0.12, 0.22 + rand() * 0.10);
         } else if (biome === 'autumn_woods') {
-          gColor.setHSL(0.09 + (rand() - 0.5) * 0.04, 0.48 + rand() * 0.15, 0.38 + rand() * 0.14);
+          gColor.setHSL(0.09 + (rand() - 0.5) * 0.04, 0.40 + rand() * 0.12, 0.30 + rand() * 0.12);
         } else if (biome === 'bamboo_grove') {
-          gColor.setHSL(0.28 + (rand() - 0.5) * 0.04, 0.52 + rand() * 0.14, 0.36 + rand() * 0.14);
+          gColor.setHSL(0.26 + (rand() - 0.5) * 0.04, 0.38 + rand() * 0.12, 0.27 + rand() * 0.10);
         } else if (biome === 'crystal_canyon') {
-          gColor.setHSL(0.55 + (rand() - 0.5) * 0.05, 0.32 + rand() * 0.14, 0.42 + rand() * 0.14);
+          gColor.setHSL(0.55 + (rand() - 0.5) * 0.05, 0.24 + rand() * 0.12, 0.32 + rand() * 0.12);
         } else if (biome === 'ancient_highlands') {
-          gColor.setHSL(0.32 + (rand() - 0.5) * 0.05, 0.24 + rand() * 0.12, 0.35 + rand() * 0.12);
+          gColor.setHSL(0.30 + (rand() - 0.5) * 0.05, 0.18 + rand() * 0.10, 0.26 + rand() * 0.10);
         } else {
-          const hueShift = biome === 'pine_forest' ? 0.27 : biome === 'blossom_grove' ? 0.23 : 0.24;
-          gColor.setHSL(hueShift + (rand() - 0.5) * 0.05, 0.44 + rand() * 0.16, 0.36 + rand() * 0.15);
+          const hueShift = biome === 'pine_forest' ? 0.27 : biome === 'blossom_grove' ? 0.22 : 0.235;
+          gColor.setHSL(hueShift + (rand() - 0.5) * 0.05, 0.32 + rand() * 0.12, 0.26 + rand() * 0.12);
         }
         const ci = grassCount * 3;
         grassColors[ci] = gColor.r;
@@ -1863,7 +2867,7 @@ export function buildWorldEnvironment(
       }
 
       // B. Wildflowers per species (typed buffers)
-      const flowerTarget = Math.round((mobilePerf ? 200 : 380) * grassDensityScale);
+      const flowerTarget = Math.round((mobilePerf ? 110 : 200) * grassDensityScale);
       const maxPerSpecies = flowerTarget;
       const flowerBuckets = [
         new Float32Array(maxPerSpecies * 16),
@@ -1918,7 +2922,7 @@ export function buildWorldEnvironment(
       }
 
       // C. Fern Bushes (typed buffers)
-      const fernTarget = Math.round((mobilePerf ? 48 : 96) * grassDensityScale);
+      const fernTarget = Math.round((mobilePerf ? 28 : 52) * grassDensityScale);
       const fernMatrices = new Float32Array(fernTarget * 16);
       const fernColors = new Float32Array(fernTarget * 3);
       let fernsPlaced = 0;
@@ -1969,7 +2973,7 @@ export function buildWorldEnvironment(
       }
 
       // D. River Reeds in this chunk
-      const reedTarget = mobilePerf ? 55 : 120;
+      const reedTarget = mobilePerf ? 36 : 68;
       const reedMatrices = new Float32Array(reedTarget * 16);
       let reedCnt = 0;
       for (let i = 0; i < reedTarget * 2 && reedCnt < reedTarget; i++) {
@@ -2025,7 +3029,7 @@ export function buildWorldEnvironment(
         });
       }
 
-      const treeTarget = mobilePerf ? 18 : 30;
+      const treeTarget = mobilePerf ? 16 : 24;
       for (let i = 0; i < 160 && allChunkTrees.length < treeTarget; i++) {
         const x = minX + rand() * CHUNK_SIZE;
         const z = minZ + rand() * CHUNK_SIZE;
@@ -2114,10 +3118,12 @@ export function buildWorldEnvironment(
         if (list.length === 0) return;
         const tInst = new THREE.InstancedMesh(tGeo, trunkMat, list.length);
         const cInst = new THREE.InstancedMesh(cGeo, canopyMat, list.length);
-        tInst.castShadow = !mobilePerf;
+        tInst.userData.floraShadow = 'trunk';
+        cInst.userData.floraShadow = 'canopy';
+        tInst.castShadow = !mobilePerf && perfTier !== 'low';
         tInst.receiveShadow = true;
         tInst.matrixAutoUpdate = false;
-        cInst.castShadow = !mobilePerf;
+        cInst.castShadow = !mobilePerf && (perfTier === 'high' || perfTier === 'ultra');
         cInst.receiveShadow = false;
         cInst.matrixAutoUpdate = false;
 
@@ -2230,7 +3236,7 @@ export function buildWorldEnvironment(
       }
       if (cactiPlaced > 0) {
         const cInst = new THREE.InstancedMesh(cactusGeo, cactusMat, cactiPlaced);
-        cInst.castShadow = !mobilePerf;
+        cInst.castShadow = false;
         cInst.receiveShadow = true;
         cInst.matrixAutoUpdate = false;
         for (let i = 0; i < cactiPlaced; i++) {
@@ -2274,7 +3280,8 @@ export function buildWorldEnvironment(
       }
       if (rocksPlaced > 0) {
         const rkInst = new THREE.InstancedMesh(rockGeo, rockMat, rocksPlaced);
-        rkInst.castShadow = !mobilePerf;
+        rkInst.userData.floraShadow = 'trunk';
+        rkInst.castShadow = !mobilePerf && perfTier !== 'low';
         rkInst.receiveShadow = true;
         rkInst.matrixAutoUpdate = false;
         for (let i = 0; i < rocksPlaced; i++) {
@@ -2496,6 +3503,90 @@ export function buildWorldEnvironment(
   group.add(wxPoints);
   disposables.push(wxGeo, wxMat, wxTexture);
 
+  // 8b. Sleek 3D Falling Rain Streaks + Pooled Water Splash Ripples & Footstep Traces
+  const rainStreakMax = mobilePerf ? 420 : 920;
+  let activeRainStreaks = rainStreakMax;
+  const rainStreakGeo = new THREE.BoxGeometry(0.018, 0.72, 0.018);
+  const rainStreakMat = new THREE.MeshBasicMaterial({
+    color: 0xd8eeff,
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+  });
+  const rainStreakInst = new THREE.InstancedMesh(rainStreakGeo, rainStreakMat, rainStreakMax);
+  rainStreakInst.frustumCulled = false;
+  rainStreakInst.visible = false;
+  rainStreakInst.count = 0;
+  group.add(rainStreakInst);
+  disposables.push(rainStreakGeo, rainStreakMat, rainStreakInst);
+
+  const rainStreakPos = new Float32Array(rainStreakMax * 3);
+  const rainStreakSpd = new Float32Array(rainStreakMax);
+  for (let i = 0; i < rainStreakMax; i++) {
+    rainStreakPos[i * 3] = (Math.random() - 0.5) * 40;
+    rainStreakPos[i * 3 + 1] = Math.random() * 20;
+    rainStreakPos[i * 3 + 2] = (Math.random() - 0.5) * 40;
+    rainStreakSpd[i] = 22 + Math.random() * 9;
+  }
+
+  const SPLASH_POOL_MAX = mobilePerf ? 90 : 180;
+  const splashGeo = new THREE.RingGeometry(0.05, 0.125, 14);
+  splashGeo.rotateX(-Math.PI / 2);
+  const splashMat = new THREE.MeshBasicMaterial({
+    color: 0xe6f6ff,
+    transparent: true,
+    opacity: 0.55,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const splashInst = new THREE.InstancedMesh(splashGeo, splashMat, SPLASH_POOL_MAX);
+  splashInst.frustumCulled = false;
+  splashInst.count = 0;
+  group.add(splashInst);
+  disposables.push(splashGeo, splashMat, splashInst);
+
+  const splashActive = new Uint8Array(SPLASH_POOL_MAX);
+  const splashX = new Float32Array(SPLASH_POOL_MAX);
+  const splashY = new Float32Array(SPLASH_POOL_MAX);
+  const splashZ = new Float32Array(SPLASH_POOL_MAX);
+  const splashAge = new Float32Array(SPLASH_POOL_MAX);
+  const splashMaxAge = new Float32Array(SPLASH_POOL_MAX);
+  const splashScale = new Float32Array(SPLASH_POOL_MAX);
+  let splashCursor = 0;
+  let rainSplashAccum = 0;
+
+  const spawnWaterTrace = (x: number, y: number, z: number, scale = 1.0) => {
+    const idx = splashCursor;
+    splashCursor = (splashCursor + 1) % SPLASH_POOL_MAX;
+    splashActive[idx] = 1;
+    splashX[idx] = x;
+    splashY[idx] = y;
+    splashZ[idx] = z;
+    splashAge[idx] = 0;
+    splashMaxAge[idx] = 0.34 + Math.random() * 0.18;
+    splashScale[idx] = scale;
+  };
+
+  const isPuddleAt = (x: number, z: number): boolean => {
+    const puddleFill = terrainUniforms.uPuddleFill.value;
+    if (puddleFill < 0.16) return false;
+    const desX = Math.max(0, Math.min(1, (x - 280) / 85));
+    const desZ = Math.max(0, Math.min(1, (z - 180) / 85));
+    const desS = Math.max(0, Math.min(1, (z - 620) / 100));
+    if (Math.max(desS, desX * desZ) > 0.55 || terrainUniforms.uSnowMix.value > 0.55) return false;
+    const y = groundHeightAt(x, z);
+    if (y < WATER_LEVEL + 0.38 || y > 8.2) return false;
+    const hdx = groundHeightAt(x + 0.45, z) - groundHeightAt(x - 0.45, z);
+    const hdz = groundHeightAt(x, z + 0.45) - groundHeightAt(x, z - 0.45);
+    if (hdx * hdx + hdz * hdz > 0.14) return false;
+    const pNoiseA =
+      Math.sin(x * 0.21 + Math.cos(z * 0.17) * 1.8) * Math.cos(z * 0.23 - Math.sin(x * 0.15) * 1.6);
+    const pNoiseB = Math.sin((x + z) * 0.43) * Math.cos((x - z) * 0.39);
+    const puddleField = pNoiseA * 0.65 + pNoiseB * 0.35;
+    const thresh = 1.08 + (0.14 - 1.08) * puddleFill;
+    return puddleField >= thresh - 0.04;
+  };
+
   const targetSeasonTint = new THREE.Color(1, 1, 1);
   const targetSkyTop = new THREE.Color(0.32, 0.6, 0.9);
   const targetSkyHorizon = new THREE.Color(0.84, 0.91, 0.96);
@@ -2507,6 +3598,8 @@ export function buildWorldEnvironment(
   let targetOvercast = 0;
   let targetWaveAmp = 1.0;
   let targetWaterState = 0.0;
+  let stormFlashVal = 0.0;
+  let stormFlashCooldown = 5.0;
 
   return {
     group,
@@ -2526,6 +3619,8 @@ export function buildWorldEnvironment(
       updateRiverStrip(z);
       updateNearGrass(x, z, true);
     },
+    spawnWaterTrace,
+    isPuddleAt,
     findTreeInFront: (px: number, pz: number, aimX: number, aimZ: number, range: number) => {
       let best: {
         id: string;
@@ -2686,6 +3781,7 @@ export function buildWorldEnvironment(
         sin: Math.sin(z.rotY),
       }));
       nearGrassTileCache.clear();
+      farGrassTileCache.clear();
       lastNearGrassX = 999999;
       updateNearGrass(sharedEnvUniforms.uPlayerPos.value.x, sharedEnvUniforms.uPlayerPos.value.z, true);
       // Rebuild only current center chunk cleanly so built houses have zero grass inside
@@ -2706,22 +3802,61 @@ export function buildWorldEnvironment(
       }
     },
     setPerfTier: (tier: GraphicsPreset) => {
+      perfTier = tier;
       const nextRadius =
-        tier === 'low' ? 13.5 : tier === 'medium' ? 19.5 : mobilePerf ? 24.5 : 29.5;
-      const nextFloraR = tier === 'low' || tier === 'medium' || mobilePerf ? 1 : 2;
+        tier === 'low'
+          ? 17.0
+          : tier === 'medium'
+            ? 24.0
+            : mobilePerf
+              ? 25.0
+              : tier === 'ultra'
+                ? 41.0
+                : 34.0;
+      const nextFarRadius =
+        tier === 'low'
+          ? 42.0
+          : tier === 'medium'
+            ? 58.0
+            : mobilePerf
+              ? 56.0
+              : tier === 'ultra'
+                ? 96.0
+                : 80.0;
+      const nextFloraR = (tier === 'high' || tier === 'ultra') && !mobilePerf ? 2 : 1;
       weatherParticlesEnabled = tier !== 'low';
       activeWxCount = tier === 'low' ? 0 : tier === 'medium' ? Math.min(320, wxCount) : wxCount;
+      activeRainStreaks = tier === 'low' ? 0 : tier === 'medium' ? Math.min(260, rainStreakMax) : rainStreakMax;
       wxGeo.setDrawRange(0, activeWxCount);
       if (!weatherParticlesEnabled) {
         wxPoints.visible = false;
         wxMat.opacity = 0;
+        rainStreakInst.visible = false;
+        rainStreakMat.opacity = 0;
       }
-      const radiusChanged = Math.abs(nextRadius - grassRadius) > 0.25;
+      const trunkShadows = !mobilePerf && tier !== 'low';
+      const canopyShadows = !mobilePerf && (tier === 'high' || tier === 'ultra');
+      for (const chunk of activeFloraChunks.values()) {
+        for (const inst of chunk.insts) {
+          if (inst.userData.floraShadow === 'trunk') inst.castShadow = trunkShadows;
+          else if (inst.userData.floraShadow === 'canopy') inst.castShadow = canopyShadows;
+        }
+      }
+      const radiusChanged = Math.abs(nextRadius - grassRadius) > 0.25 || Math.abs(nextFarRadius - farGrassRadius) > 0.25;
       grassRadius = nextRadius;
       grassRadiusSq = nextRadius * nextRadius;
-      grassFadeStart = Math.max(4, nextRadius - 6.0);
+      grassFadeStart = Math.max(5, nextRadius - 7.5);
       grassFadeStartSq = grassFadeStart * grassFadeStart;
       grassFadeSpan = Math.max(1, nextRadius - grassFadeStart);
+
+      farGrassRadius = nextFarRadius;
+      farGrassRadiusSq = nextFarRadius * nextFarRadius;
+      farGrassInner = Math.max(8, nextRadius - 4.5);
+      farGrassInnerSq = farGrassInner * farGrassInner;
+      farGrassFadeStart = Math.max(18, nextFarRadius - 18.0);
+      farGrassFadeStartSq = farGrassFadeStart * farGrassFadeStart;
+      farGrassFadeSpan = Math.max(1, nextFarRadius - farGrassFadeStart);
+
       if (radiusChanged) {
         lastNearGrassX = 999999;
         updateNearGrass(sharedEnvUniforms.uPlayerPos.value.x, sharedEnvUniforms.uPlayerPos.value.z, true);
@@ -2761,12 +3896,37 @@ export function buildWorldEnvironment(
     update: (elapsed: number, dt: number) => {
       envElapsedSec = elapsed;
       skyMat.uniforms.uTime.value = elapsed;
+      sunDiscMat.uniforms.uTime.value = elapsed;
+      sunShaftMat.uniforms.uTime.value = elapsed;
+      terrainUniforms.uTime.value = elapsed;
       waterUniforms.uTime.value = elapsed;
       sharedEnvUniforms.uTime.value = elapsed;
       const flowSpeed =
         waterUniforms.uWaterState.value === 3 ? 0.03 : waterUniforms.uWaterState.value === 1 ? 0.28 : 0.18;
       textures.waterRippleNormal.offset.y -= dt * flowSpeed;
       textures.waterRippleNormal.offset.x += dt * 0.035;
+
+      // Update pooled expanding droplet & footstep splash ripple rings (zero GC)
+      let activeSplashes = 0;
+      for (let i = 0; i < SPLASH_POOL_MAX; i++) {
+        if (!splashActive[i]) continue;
+        splashAge[i] += dt;
+        const maxA = splashMaxAge[i];
+        if (splashAge[i] >= maxA) {
+          splashActive[i] = 0;
+          continue;
+        }
+        const t = splashAge[i] / maxA;
+        const sc = splashScale[i] * (0.45 + t * 2.75);
+        dummy.position.set(splashX[i], splashY[i] + 0.025, splashZ[i]);
+        dummy.rotation.set(0, i * 0.7, 0);
+        dummy.scale.set(sc, 1.0, sc);
+        dummy.updateMatrix();
+        splashInst.setMatrixAt(activeSplashes, dummy.matrix);
+        activeSplashes++;
+      }
+      splashInst.count = activeSplashes;
+      if (activeSplashes > 0) splashInst.instanceMatrix.needsUpdate = true;
 
       // Automatic tree regrowth (stump disappears & sapling grows back smoothly to full size)
       for (const [id, dormant] of dormantChoppedTrees.entries()) {
@@ -2838,6 +3998,7 @@ export function buildWorldEnvironment(
       sunDir: THREE.Vector3,
       dt: number,
       elapsed: number,
+      celestial?: EnvironmentCelestialState,
     ) => {
       ensureChunksAround(playerPos.x, playerPos.z, false);
       updateNearGrass(playerPos.x, playerPos.z, false);
@@ -2846,104 +4007,245 @@ export function buildWorldEnvironment(
         updateRiverStrip(playerPos.z);
       }
 
+      const daylight = celestial?.daylight ?? 1.0;
+      const isUnderground = celestial?.isUnderground ?? false;
+      const moonDir = celestial?.moonDir;
+
       skyMat.uniforms.uSunDir.value.copy(sunDir);
+      if (moonDir) {
+        skyMat.uniforms.uMoonDir.value.copy(moonDir);
+        terrainUniforms.uMoonDir.value.copy(moonDir);
+        waterUniforms.uMoonDir.value.copy(moonDir);
+      } else {
+        skyMat.uniforms.uMoonDir.value.copy(sunDir).negate();
+        terrainUniforms.uMoonDir.value.copy(skyMat.uniforms.uMoonDir.value);
+        waterUniforms.uMoonDir.value.copy(skyMat.uniforms.uMoonDir.value);
+      }
+      moonDiscMat.uniforms.uSunDir.value.copy(sunDir);
       waterUniforms.uSunDir.value.copy(sunDir);
+      terrainUniforms.uSunDir.value.copy(sunDir);
+
       skyDome.position.set(playerPos.x, 0, playerPos.z);
-      sunGroup.position.copy(playerPos).addScaledVector(sunDir, 380);
+      sunGroup.position.copy(playerPos).addScaledVector(sunDir, 225);
+      moonGroup.position.copy(playerPos).addScaledVector(skyMat.uniforms.uMoonDir.value, 222);
 
       if (season === 'spring') {
-        targetSeasonTint.setRGB(0.88, 1.15, 0.85);
+        targetSeasonTint.setRGB(0.84, 0.94, 0.78);
         targetSnowMix = 0.0;
       } else if (season === 'summer') {
-        targetSeasonTint.setRGB(1.0, 1.0, 0.96);
+        targetSeasonTint.setRGB(0.92, 0.88, 0.80);
         targetSnowMix = 0.0;
       } else if (season === 'autumn') {
-        targetSeasonTint.setRGB(1.22, 0.84, 0.44);
+        targetSeasonTint.setRGB(1.06, 0.74, 0.40);
         targetSnowMix = 0.0;
       } else {
-        targetSeasonTint.setRGB(0.82, 0.9, 0.98);
+        targetSeasonTint.setRGB(0.76, 0.84, 0.94);
         targetSnowMix = 1.0;
       }
 
-      targetWetness = weather === 'rain' ? 1.0 : weather === 'fog' ? 0.25 : 0.0;
-      targetOvercast = weather === 'rain' ? 0.85 : weather === 'fog' ? 0.65 : weather === 'precip' ? 0.35 : 0.0;
+      const isRain = weather === 'rain';
+      targetWetness = isRain ? 1.0 : weather === 'fog' ? 0.45 : 0.12;
+      targetOvercast = isRain ? 0.90 : weather === 'fog' ? 0.72 : weather === 'precip' ? 0.48 : 0.28;
 
-      if (weather === 'rain') {
-        targetSkyTop.setRGB(0.28, 0.36, 0.46);
-        targetSkyHorizon.setRGB(0.56, 0.64, 0.72);
-        targetSunColor.setRGB(0.75, 0.8, 0.88);
-        targetWaterDeep.setHex(0x0b2c4e);
-        targetWaterShallow.setHex(0x1b6276);
-        targetWaveAmp = 1.85;
+      // Dynamic puddle accumulation in rain & gradual drying in clear/sunny weather
+      const puddleTarget = isRain && season !== 'winter' ? 1.0 : 0.0;
+      const puddleRate = isRain ? dt * 0.095 : dt * 0.035;
+      terrainUniforms.uPuddleFill.value = THREE.MathUtils.lerp(terrainUniforms.uPuddleFill.value, puddleTarget, Math.min(1, puddleRate));
+      const targetRainRate = isRain ? 1.0 : 0.0;
+      terrainUniforms.uRainRate.value = THREE.MathUtils.lerp(terrainUniforms.uRainRate.value, targetRainRate, Math.min(1, dt * 2.4));
+      waterUniforms.uRainRate.value = terrainUniforms.uRainRate.value;
+
+      if (isRain) {
+        targetSkyTop.setRGB(0.11, 0.15, 0.22);
+        targetSkyHorizon.setRGB(0.28, 0.33, 0.39);
+        targetSunColor.setRGB(0.66, 0.72, 0.82);
+        targetWaterDeep.setHex(0x05121f);
+        targetWaterShallow.setHex(0x0e2c3a);
+        targetWaveAmp = 1.95;
         targetWaterState = 1.0;
       } else if (weather === 'fog') {
-        targetSkyTop.setRGB(0.55, 0.64, 0.72);
-        targetSkyHorizon.setRGB(0.76, 0.83, 0.88);
-        targetSunColor.setRGB(0.88, 0.9, 0.92);
-        targetWaterDeep.setHex(0x16446b);
-        targetWaterShallow.setHex(0x3a8296);
+        targetSkyTop.setRGB(0.22, 0.28, 0.34);
+        targetSkyHorizon.setRGB(0.44, 0.49, 0.54);
+        targetSunColor.setRGB(0.80, 0.82, 0.84);
+        targetWaterDeep.setHex(0x071826);
+        targetWaterShallow.setHex(0x163c48);
         targetWaveAmp = 0.65;
         targetWaterState = 2.0;
       } else if (season === 'winter') {
-        targetSkyTop.setRGB(0.42, 0.64, 0.88);
-        targetSkyHorizon.setRGB(0.86, 0.92, 0.98);
-        targetSunColor.setRGB(0.95, 0.97, 1.0);
-        targetWaterDeep.setHex(0x123e6d);
-        targetWaterShallow.setHex(0x479ec2);
+        targetSkyTop.setRGB(0.16, 0.26, 0.40);
+        targetSkyHorizon.setRGB(0.46, 0.53, 0.60);
+        targetSunColor.setRGB(0.88, 0.90, 0.95);
+        targetWaterDeep.setHex(0x07192c);
+        targetWaterShallow.setHex(0x1e4a5e);
         targetWaveAmp = 0.52;
         targetWaterState = 3.0;
       } else if (season === 'autumn') {
-        targetSkyTop.setRGB(0.34, 0.56, 0.84);
-        targetSkyHorizon.setRGB(0.9, 0.84, 0.76);
-        targetSunColor.setRGB(1.0, 0.84, 0.6);
-        targetWaterDeep.setHex(0x103c70);
-        targetWaterShallow.setHex(0x21869b);
+        targetSkyTop.setRGB(0.14, 0.20, 0.30);
+        targetSkyHorizon.setRGB(0.46, 0.38, 0.32);
+        targetSunColor.setRGB(0.95, 0.72, 0.46);
+        targetWaterDeep.setHex(0x061626);
+        targetWaterShallow.setHex(0x123846);
         targetWaveAmp = 1.05;
         targetWaterState = 0.0;
       } else {
-        targetSkyTop.setRGB(0.32, 0.6, 0.9);
-        targetSkyHorizon.setRGB(0.84, 0.91, 0.96);
-        targetSunColor.setRGB(1.0, 0.93, 0.76);
-        targetWaterDeep.setHex(0x0f3b76);
-        targetWaterShallow.setHex(0x1f8fa8);
+        targetSkyTop.setRGB(0.10, 0.16, 0.26);
+        targetSkyHorizon.setRGB(0.36, 0.42, 0.48);
+        targetSunColor.setRGB(0.94, 0.81, 0.60);
+        targetWaterDeep.setHex(0x061626);
+        targetWaterShallow.setHex(0x113646);
         targetWaveAmp = 1.0;
         targetWaterState = 0.0;
       }
 
-      const k = 1 - Math.exp(-dt * 2.2);
+      // Modulate sky & horizon smoothly for sunset/moonlit-night cycle
+      const sunLow = Math.max(0, 1 - Math.abs(sunDir.y - 0.08) / 0.26) * (1 - targetOvercast * 0.65);
+      if (sunLow > 0.01) {
+        targetSkyHorizon.lerp(new THREE.Color(0.76, 0.38, 0.20), sunLow * 0.55);
+        targetSunColor.lerp(new THREE.Color(0.96, 0.56, 0.26), sunLow * 0.72);
+      }
+      const nightFactor = Math.max(0, 1 - daylight * 1.35);
+      if (nightFactor > 0.01) {
+        targetSkyTop.lerp(new THREE.Color(0.02, 0.04, 0.10), nightFactor * 0.94);
+        targetSkyHorizon.lerp(new THREE.Color(0.05, 0.09, 0.17), nightFactor * 0.92);
+      }
+
+      const k = celestial?.snap ? 1 : 1 - Math.exp(-dt * 2.2);
       terrainUniforms.uSeasonTint.value.lerp(targetSeasonTint, k);
       terrainUniforms.uSnowMix.value = THREE.MathUtils.lerp(terrainUniforms.uSnowMix.value, targetSnowMix, k);
       terrainUniforms.uWetness.value = THREE.MathUtils.lerp(terrainUniforms.uWetness.value, targetWetness, k);
+      terrainUniforms.uDaylight.value = THREE.MathUtils.lerp(terrainUniforms.uDaylight.value, daylight, k);
+      waterUniforms.uDaylight.value = terrainUniforms.uDaylight.value;
+      skyMat.uniforms.uDaylight.value = terrainUniforms.uDaylight.value;
+
       skyMat.uniforms.uSkyTop.value.lerp(targetSkyTop, k);
       skyMat.uniforms.uSkyHorizon.value.lerp(targetSkyHorizon, k);
       skyMat.uniforms.uSunColor.value.lerp(targetSunColor, k);
       skyMat.uniforms.uOvercast.value = THREE.MathUtils.lerp(skyMat.uniforms.uOvercast.value, targetOvercast, k);
+      terrainUniforms.uOvercast.value = skyMat.uniforms.uOvercast.value;
+      waterUniforms.uOvercast.value = skyMat.uniforms.uOvercast.value;
+
       waterUniforms.uWaterDeep.value.lerp(targetWaterDeep, k);
       waterUniforms.uWaterShallow.value.lerp(targetWaterShallow, k);
       waterUniforms.uWaveAmp.value = THREE.MathUtils.lerp(waterUniforms.uWaveAmp.value, targetWaveAmp, k);
       waterUniforms.uWaterState.value = THREE.MathUtils.lerp(waterUniforms.uWaterState.value, targetWaterState, k);
 
-      sunDiscMat.color.copy(skyMat.uniforms.uSunColor.value);
-      sunHaloMat.opacity = Math.max(0.05, 0.28 * (1 - skyMat.uniforms.uOvercast.value * 0.8));
+      // Subtle cloud-lightning flicker during rainstorms
+      if (isRain) {
+        stormFlashCooldown -= dt;
+        if (stormFlashCooldown <= 0) {
+          stormFlashVal = 0.8 + Math.random() * 0.45;
+          stormFlashCooldown = 6 + Math.random() * 9;
+        }
+      }
+      stormFlashVal = Math.max(0, stormFlashVal - dt * 3.8);
+      skyMat.uniforms.uLightning.value = stormFlashVal;
 
-      const showParticles = weatherParticlesEnabled && (weather === 'rain' || weather === 'precip');
-      if (!showParticles) {
+      // Update Sun & Moon discs and halos
+      const sunUpVis = Math.max(0, Math.min(1, (sunDir.y + 0.08) / 0.24));
+      const moonUpVis = Math.max(0, Math.min(1, (skyMat.uniforms.uMoonDir.value.y + 0.06) / 0.24));
+      const clearVis = Math.max(0.15, 1 - skyMat.uniforms.uOvercast.value * 0.85);
+      sunGroup.visible = sunUpVis > 0.01 && !isUnderground;
+      sunDiscMat.uniforms.uSunColor.value.copy(skyMat.uniforms.uSunColor.value);
+      sunDiscMat.uniforms.uVisibility.value = sunUpVis * clearVis;
+      sunHaloMat.uniforms.uSunColor.value.copy(skyMat.uniforms.uSunColor.value);
+      sunHaloMat.uniforms.uOpacity.value = 0.48 * sunUpVis * clearVis;
+
+      const moonNightFade = Math.max(0.18, 1 - daylight * 0.78);
+      moonGroup.visible = moonUpVis > 0.01 && !isUnderground;
+      moonDiscMat.uniforms.uAlpha.value = moonUpVis * moonNightFade * (1 - skyMat.uniforms.uOvercast.value * 0.78);
+      moonHaloMat.uniforms.uOpacity.value = 0.42 * moonUpVis * (1 - daylight * 0.68) * clearVis;
+
+      // Update 3D Sunbeam / Moonbeam Shafts tilted parallel to active celestial light
+      const activeShaftDir = daylight > 0.22 ? sunDir : skyMat.uniforms.uMoonDir.value;
+      const shaftElev = Math.max(0, activeShaftDir.y);
+      const shaftVis =
+        !isUnderground &&
+        perfTier !== 'low' &&
+        shaftElev > 0.07 &&
+        skyMat.uniforms.uOvercast.value < 0.84;
+      sunShaftGroup.visible = shaftVis;
+      if (shaftVis) {
+        sunShaftGroup.position.set(playerPos.x, playerPos.y, playerPos.z);
+        const lean = Math.min(0.84, Math.hypot(activeShaftDir.x, activeShaftDir.z) / Math.max(0.18, shaftElev) * 0.44);
+        sunShaftGroup.rotation.set(activeShaftDir.z * lean, 0, -activeShaftDir.x * lean);
+        if (daylight > 0.22) {
+          sunShaftMat.uniforms.uColor.value.copy(skyMat.uniforms.uSunColor.value);
+          sunShaftMat.uniforms.uIntensity.value =
+            (0.085 + 0.095 * (1 - shaftElev)) * (1 - skyMat.uniforms.uOvercast.value * 0.75) * Math.min(1, shaftElev * 4);
+        } else {
+          sunShaftMat.uniforms.uColor.value.setRGB(0.62, 0.76, 1.0);
+          sunShaftMat.uniforms.uIntensity.value =
+            0.058 * (1 - skyMat.uniforms.uOvercast.value * 0.75) * Math.min(1, shaftElev * 4);
+        }
+      }
+
+      // Rain droplets hitting terrain/puddles/river spawn splash rings around player
+      if (isRain && !isUnderground && terrainUniforms.uRainRate.value > 0.12 && perfTier !== 'low') {
+        const spawnRate = (mobilePerf ? 36 : 85) * terrainUniforms.uRainRate.value;
+        rainSplashAccum += dt * spawnRate;
+        const maxSpawns = Math.min(6, Math.floor(rainSplashAccum));
+        rainSplashAccum -= maxSpawns;
+        for (let s = 0; s < maxSpawns; s++) {
+          const sx = playerPos.x + (Math.random() - 0.5) * 26;
+          const sz = playerPos.z + (Math.random() - 0.5) * 26;
+          const gy = groundHeightAt(sx, sz);
+          const sy = gy <= WATER_LEVEL + 0.04 ? WATER_LEVEL : gy;
+          spawnWaterTrace(sx, sy, sz, 0.72 + Math.random() * 0.58);
+        }
+      }
+
+      // Sleek 3D Falling Rain Streaks when raining
+      const showRainStreaks = weatherParticlesEnabled && isRain && !isUnderground;
+      if (showRainStreaks) {
+        rainStreakInst.visible = true;
+        rainStreakMat.opacity = THREE.MathUtils.lerp(rainStreakMat.opacity, 0.42, k * 2.5);
+        const boxHalf = 19.5;
+        const minY = playerPos.y - 2.0;
+        const maxY = playerPos.y + 17.5;
+        let drawn = 0;
+        for (let i = 0; i < activeRainStreaks; i++) {
+          const idx = i * 3;
+          let rx = rainStreakPos[idx] + 2.4 * dt;
+          let ry = rainStreakPos[idx + 1] - rainStreakSpd[i] * dt;
+          let rz = rainStreakPos[idx + 2] + 1.1 * dt;
+          if (ry < minY) ry = maxY - Math.random() * 2.5;
+          if (rx < playerPos.x - boxHalf) rx += boxHalf * 2;
+          else if (rx > playerPos.x + boxHalf) rx -= boxHalf * 2;
+          if (rz < playerPos.z - boxHalf) rz += boxHalf * 2;
+          else if (rz > playerPos.z + boxHalf) rz -= boxHalf * 2;
+          rainStreakPos[idx] = rx;
+          rainStreakPos[idx + 1] = ry;
+          rainStreakPos[idx + 2] = rz;
+
+          dummy.position.set(rx, ry, rz);
+          dummy.rotation.set(0.06, 0, -0.1);
+          dummy.scale.set(1, 0.85 + (i % 4) * 0.14, 1);
+          dummy.updateMatrix();
+          rainStreakInst.setMatrixAt(drawn++, dummy.matrix);
+        }
+        rainStreakInst.count = drawn;
+        rainStreakInst.instanceMatrix.needsUpdate = true;
+      } else {
+        rainStreakMat.opacity = Math.max(0, rainStreakMat.opacity - dt * 3.0);
+        if (rainStreakMat.opacity <= 0.01) {
+          rainStreakInst.visible = false;
+          rainStreakInst.count = 0;
+        }
+      }
+
+      const showPoints = weatherParticlesEnabled && weather === 'precip' && !isUnderground;
+      if (!showPoints) {
         wxMat.opacity = Math.max(0, wxMat.opacity - dt * 2.5);
         wxPoints.visible = weatherParticlesEnabled && wxMat.opacity > 0.01;
         return;
       }
       wxPoints.visible = true;
-      const targetOp = weather === 'rain' ? 0.6 : 0.78;
-      wxMat.opacity = THREE.MathUtils.lerp(wxMat.opacity, targetOp, k * 2);
+      wxMat.opacity = THREE.MathUtils.lerp(wxMat.opacity, 0.78, k * 2);
 
-      let fallY = -23;
-      let driftX = 2.4;
-      let driftZ = 1.2;
-      if (weather === 'rain') {
-        wxMat.color.setHex(0xcbe8ff);
-        wxMat.size = 0.13;
-        fallY = -24;
-      } else if (season === 'winter') {
+      let fallY = -2.4;
+      let driftX = 1.5;
+      const driftZ = 1.2;
+      if (season === 'winter') {
         wxMat.color.setHex(0xf8fafc);
         wxMat.size = 0.2;
         fallY = -3.6;
@@ -2977,10 +4279,10 @@ export function buildWorldEnvironment(
         let y = arr[idx + 1];
         let z = arr[idx + 2];
 
-        const swirl = weather === 'rain' ? 0 : Math.sin(elapsed * 2.1 + seed) * 1.6;
+        const swirl = Math.sin(elapsed * 2.1 + seed) * 1.6;
         x += (driftX + swirl) * dt;
         y += fallY * dt;
-        z += (driftZ + Math.cos(elapsed * 1.7 + seed) * (weather === 'rain' ? 0 : 1.3)) * dt;
+        z += (driftZ + Math.cos(elapsed * 1.7 + seed) * 1.3) * dt;
 
         if (y < minY) y = maxY - Math.random() * 2;
         if (x < playerPos.x - boxHalf) x += boxHalf * 2;

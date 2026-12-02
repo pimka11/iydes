@@ -2,12 +2,12 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { soundEngine } from './audio';
 import { buildWorldEnvironment, BuildExclusionZone, ObstacleCollider, WorldEnvironment } from './environment';
 import {
+  animateHorseRig,
   buildAdminGalleryPainting,
   buildArchedBridge,
   buildCabin,
@@ -16,6 +16,7 @@ import {
   buildCoinModel,
   buildDungeonStructure,
   buildFinalBossArena,
+  buildHorseMount,
   buildMobModel,
   buildPeacefulMobModel,
   buildPlayerStructureModel,
@@ -31,6 +32,7 @@ import {
   DungeonVisual,
   ensurePlayerWeaponMesh,
   HIT_FLASH_MAT,
+  HorseRig,
   MobVisual,
   PeacefulMobVisual,
   PlayerRig,
@@ -40,6 +42,7 @@ import {
 import { MultiplayerClient } from './multiplayer';
 import {
   clearSavedGame,
+  loadLocalGraphicsSettings,
   loadSavedGame,
   saveGameToStorage,
 } from './save';
@@ -147,18 +150,112 @@ function packColliderCell(cx: number, cz: number): number {
 const _v1 = new THREE.Vector3();
 const _camGoal = new THREE.Vector3();
 const _lookTarget = new THREE.Vector3();
+const _camFwd = new THREE.Vector3();
+const _sunWorldPos = new THREE.Vector3();
+const _sunNdc = new THREE.Vector3();
 
-// Lightweight single-pass distant background blur shader
+// Depth-occluded radial Sun/Moon Volumetric God-Ray & Atmospheric Contrast Pass
+const AtmosphereGodRayShader = {
+  name: 'AtmosphereGodRayShader',
+  uniforms: {
+    tDiffuse: { value: null },
+    tDepth: { value: null },
+    uLightUv: { value: new THREE.Vector2(0.5, 0.75) },
+    uLightColor: { value: new THREE.Color(1.0, 0.9, 0.68) },
+    uExposure: { value: 0.0 },
+    uDensity: { value: 0.9 },
+    uDecay: { value: 0.94 },
+    uSamples: { value: 12 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    varying vec2 vUv;
+    uniform sampler2D tDiffuse;
+    uniform sampler2D tDepth;
+    uniform vec2 uLightUv;
+    uniform vec3 uLightColor;
+    uniform float uExposure;
+    uniform float uDensity;
+    uniform float uDecay;
+    uniform int uSamples;
+
+    void main() {
+      vec4 baseCol = texture2D(tDiffuse, vUv);
+      if (uExposure > 0.002) {
+        vec2 deltaUv = (vUv - uLightUv) * (uDensity / float(uSamples));
+        vec2 coord = vUv;
+        float dither = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+        coord -= deltaUv * dither;
+        float illuminationDecay = 1.0;
+        float shafts = 0.0;
+        for (int i = 0; i < 12; i++) {
+          if (i >= uSamples) break;
+          coord -= deltaUv;
+          if (coord.x >= 0.0 && coord.x <= 1.0 && coord.y >= 0.0 && coord.y <= 1.0) {
+            float d = texture2D(tDepth, coord).x;
+            float skyMask = smoothstep(0.992, 0.9995, d);
+            shafts += skyMask * illuminationDecay;
+          }
+          illuminationDecay *= uDecay;
+        }
+        float radialFalloff = exp(-length(vUv - uLightUv) * 1.4);
+        shafts = (shafts / float(uSamples)) * radialFalloff * uExposure;
+        baseCol.rgb += uLightColor * shafts;
+      }
+      // Dark Fantasy linear-HDR color grading: tempered saturation, cool-slate shadows, moody vignette
+      float lum = dot(max(baseCol.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+      vec3 graded = mix(vec3(lum), baseCol.rgb, 0.86);
+      float shadowZone = 1.0 - smoothstep(0.015, 0.26, lum);
+      graded = mix(graded, graded * vec3(0.84, 0.90, 1.08), shadowZone * 0.48);
+      graded *= mix(0.86, 1.03, smoothstep(0.01, 0.34, lum));
+      vec2 vEdge = vUv * (1.0 - vUv);
+      float vig = clamp(pow(vEdge.x * vEdge.y * 16.0, 0.16), 0.64, 1.0);
+      baseCol.rgb = graded * mix(1.0, vig, 0.56);
+      gl_FragColor = baseCol;
+    }
+  `,
+};
+
+// Lightweight linear HDR scene blit into EffectComposer swap buffer
+const SceneBlitShader = {
+  name: 'SceneBlitShader',
+  uniforms: {
+    tDiffuse: { value: null },
+    tScene: { value: null },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    varying vec2 vUv;
+    uniform sampler2D tScene;
+    void main() {
+      gl_FragColor = texture2D(tScene, vUv);
+    }
+  `,
+};
+
+// Lightweight single-pass cinematic depth-of-field shader
 const FastDofShader = {
   name: 'FastDofShader',
   uniforms: {
     tDiffuse: { value: null },
     tDepth: { value: null },
-    uFocus: { value: 6.5 },
+    uFocus: { value: 7.5 },
     uNear: { value: 0.15 },
-    uFar: { value: 460.0 },
+    uFar: { value: 520.0 },
     uTexel: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
-    uMaxBlur: { value: 4.5 },
+    uMaxBlur: { value: 6.0 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -182,23 +279,27 @@ const FastDofShader = {
       vec4 center = texture2D(tDiffuse, vUv);
       float rawDepth = texture2D(tDepth, vUv).x;
       float dist = -perspectiveDepthToViewZ(rawDepth, uNear, uFar);
-      float farFactor = clamp((dist - (uFocus + 18.0)) / 52.0, 0.0, 1.0);
+      float farFactor = smoothstep(uFocus + 9.0, uFocus + 44.0, dist);
+      float nearFactor = smoothstep(max(0.4, uFocus - 2.8), 0.75, dist) * 0.42;
+      float blurFactor = max(farFactor, nearFactor);
 
-      if (farFactor < 0.08) {
+      if (blurFactor < 0.04) {
         gl_FragColor = center;
         return;
       }
 
-      float r = farFactor * uMaxBlur;
+      float r = blurFactor * uMaxBlur;
+      vec2 o1 = uTexel * r;
+      vec2 o2 = uTexel * (r * 0.7071);
       vec4 acc = center;
-      acc += texture2D(tDiffuse, vUv + vec2( 1.0,  0.0) * uTexel * r);
-      acc += texture2D(tDiffuse, vUv + vec2(-1.0,  0.0) * uTexel * r);
-      acc += texture2D(tDiffuse, vUv + vec2( 0.0,  1.0) * uTexel * r);
-      acc += texture2D(tDiffuse, vUv + vec2( 0.0, -1.0) * uTexel * r);
-      acc += texture2D(tDiffuse, vUv + vec2( 0.7,  0.7) * uTexel * r * 0.85);
-      acc += texture2D(tDiffuse, vUv + vec2(-0.7,  0.7) * uTexel * r * 0.85);
-      acc += texture2D(tDiffuse, vUv + vec2( 0.7, -0.7) * uTexel * r * 0.85);
-      acc += texture2D(tDiffuse, vUv + vec2(-0.7, -0.7) * uTexel * r * 0.85);
+      acc += texture2D(tDiffuse, vUv + vec2( o1.x,  0.0));
+      acc += texture2D(tDiffuse, vUv + vec2(-o1.x,  0.0));
+      acc += texture2D(tDiffuse, vUv + vec2( 0.0,   o1.y));
+      acc += texture2D(tDiffuse, vUv + vec2( 0.0,  -o1.y));
+      acc += texture2D(tDiffuse, vUv + vec2( o2.x,  o2.y));
+      acc += texture2D(tDiffuse, vUv + vec2(-o2.x,  o2.y));
+      acc += texture2D(tDiffuse, vUv + vec2( o2.x, -o2.y));
+      acc += texture2D(tDiffuse, vUv + vec2(-o2.x, -o2.y));
       gl_FragColor = acc / 9.0;
     }
   `,
@@ -418,7 +519,10 @@ export class BlocklandWorld {
 
   private renderer!: THREE.WebGLRenderer;
   private composer: EffectComposer | null = null;
+  private sceneRT: THREE.WebGLRenderTarget | null = null;
+  private sceneCopyPass: ShaderPass | null = null;
   private dofPass: ShaderPass | null = null;
+  private godRayPass: ShaderPass | null = null;
   private bloomPass: UnrealBloomPass | null = null;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
@@ -427,6 +531,14 @@ export class BlocklandWorld {
   private textures!: ProceduralTextures;
   private env!: WorldEnvironment;
   private playerRig!: PlayerRig;
+  private horseRig!: HorseRig;
+  private horseX = -6.5;
+  private horseY = 2;
+  private horseZ = 8.2;
+  private horseYaw = Math.PI * 0.85;
+  private horsePhase = 0;
+  private horseMounted = false;
+  private horseDustTimer = 0;
 
   private cabins: CabinMount[] = [];
   private caves: CaveMount[] = [];
@@ -507,6 +619,7 @@ export class BlocklandWorld {
   private grounded = true;
   private inWater = false;
   private insideCabin = false;
+  private lastInsideCabinId: string | null | undefined = undefined;
   private insideCave = false;
   private insideCaveSite: CaveSite | null = null;
   private walkPhase = 0;
@@ -543,7 +656,14 @@ export class BlocklandWorld {
   private autoWeatherTimer = WEATHER_DURATION_SEC;
   private autoSeasonTimer = SEASON_DURATION_SEC;
   private sunDir = new THREE.Vector3(-0.32, 0.46, -0.82).normalize();
-  private targetFogColor = new THREE.Color(0xcbdde6);
+  private moonDir = new THREE.Vector3(0.32, -0.46, 0.82).normalize();
+  private shadowDir = new THREE.Vector3(-0.32, 0.46, -0.82).normalize();
+  private celestialAngle = 0.44;
+  private daylightFactor = 1.0;
+  private targetFogColor = new THREE.Color(0x45515c);
+  private targetSunLightColor = new THREE.Color(0xe8cfa0);
+  private targetHemiSkyColor = new THREE.Color(0x68809e);
+  private targetHemiGroundColor = new THREE.Color(0x0e1014);
   private waterRippleTimer = 0;
   private cameraShake = 0;
   private stepShake = 0;
@@ -556,8 +676,8 @@ export class BlocklandWorld {
   private maxStamina = 100;
   private xp = 0;
   private xpToNext = 100;
-  private level = 1;
-  private coins = 25;
+  private level = 0;
+  private coins = 0;
   private kills = 0;
   private wave = 1;
   private hurtCooldown = 0;
@@ -578,7 +698,7 @@ export class BlocklandWorld {
     raw_meat: 0,
   };
   private consumables: Record<ConsumableId, number> = createDefaultConsumables();
-  private upgrades = new Set<UpgradeId>();
+  private upgrades = new Set<UpgradeId>(['tool_rake']);
   private villagerGreeted = false;
   private explorerGreeted = false;
   private mayorGreeted = false;
@@ -641,6 +761,7 @@ export class BlocklandWorld {
   private trailVisits = new Map<string, number>();
   private trampledTrailPoints: TrailCellPoint[] = [];
   private lastTrailCellKey = '';
+  private nearTrailCount = 0;
   private lastSavedAt: number | null = null;
   private autosaveTimer = 0;
   private loadedFromSave = false;
@@ -1055,6 +1176,18 @@ export class BlocklandWorld {
       const breathe = Math.sin(elapsed * 2.4 + rp.x * 0.3) * 0.03;
       rp.rig.bodyTilt.rotation.x = moving ? 0.08 : breathe;
       rp.rig.head.rotation.y = Math.sin(elapsed * 0.9 + rp.z) * 0.05;
+      if (rp.rig.cape) {
+        const capeBillow = moving ? 0.34 + Math.sin(elapsed * 9.0 + rp.x) * 0.1 : 0.08 + Math.sin(elapsed * 2.4 + rp.z) * 0.04;
+        rp.rig.cape.rotation.x = THREE.MathUtils.damp(rp.rig.cape.rotation.x, capeBillow, 10, dt);
+      }
+      if (rp.rig.headbandTail) {
+        rp.rig.headbandTail.rotation.x = THREE.MathUtils.damp(
+          rp.rig.headbandTail.rotation.x,
+          moving ? 0.42 + Math.sin(elapsed * 10 + rp.z) * 0.15 : 0.08 + Math.sin(elapsed * 3.1) * 0.06,
+          10,
+          dt,
+        );
+      }
     }
   }
 
@@ -1112,8 +1245,8 @@ export class BlocklandWorld {
     this.stamina = Math.max(0, Math.min(this.maxStamina, saved.stamina ?? this.maxStamina));
     this.xp = saved.xp ?? 0;
     this.xpToNext = saved.xpToNext || 100;
-    this.level = Math.max(1, saved.level || 1);
-    this.coins = Math.max(0, saved.coins ?? 25);
+    this.level = Math.max(0, saved.level ?? 0);
+    this.coins = Math.max(0, saved.coins ?? 0);
     this.kills = Math.max(0, saved.kills ?? 0);
     this.wave = Math.max(1, saved.wave || 1);
     if (saved.activeWeapon) this.activeWeapon = saved.activeWeapon;
@@ -1144,6 +1277,7 @@ export class BlocklandWorld {
     }
     if (Array.isArray(saved.upgrades)) {
       this.upgrades = new Set(saved.upgrades);
+      this.upgrades.add('tool_rake');
       this.cachedUpgradesSize = -1;
     }
     if (saved.quests) {
@@ -1197,6 +1331,12 @@ export class BlocklandWorld {
   }
 
   private initScene() {
+    const initialGfx = loadLocalGraphicsSettings();
+    this.graphicsSettings = { ...initialGfx };
+    this.dofEnabled = initialGfx.dofEnabled;
+    this.ecoMode = initialGfx.ecoMode;
+    this.shadowUpscale = initialGfx.shadowQuality === '4k';
+
     const saved = loadSavedGame();
     this.worldSeed = this.initialWorldSeed ?? saved?.worldSeed ?? 42069;
     initializeWorldLayout(this.worldSeed);
@@ -1214,16 +1354,20 @@ export class BlocklandWorld {
     const height = this.container.clientHeight || window.innerHeight;
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl && !this.isMobile,
+      antialias: !this.isSoftwareGl && !this.isMobile && this.graphicsSettings.preset === 'ultra',
       powerPreference: 'high-performance',
     });
     this.renderer.setSize(width, height);
     this.applyRenderScale();
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.24;
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = this.isMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+    this.renderer.toneMappingExposure = 0.88;
+    const shadowsEnabled = !this.isSoftwareGl && this.graphicsSettings.shadowQuality !== 'off';
+    this.renderer.shadowMap.enabled = shadowsEnabled;
+    this.renderer.shadowMap.type =
+      this.graphicsSettings.preset === 'high' || this.graphicsSettings.preset === 'ultra'
+        ? THREE.PCFSoftShadowMap
+        : THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
     while (this.container.firstChild) {
@@ -1232,46 +1376,50 @@ export class BlocklandWorld {
     this.container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    const mistColor = new THREE.Color(0xcbdde6);
+    const mistColor = new THREE.Color(0x45515c);
     this.scene.background = mistColor;
-    this.scene.fog = new THREE.FogExp2(0xcbdde6, 0.0044);
+    this.scene.fog = new THREE.FogExp2(0x45515c, 0.0064);
 
-    if (!this.isMobile) {
+    if (!this.isSoftwareGl && this.graphicsSettings.preset !== 'low') {
       const pmrem = new THREE.PMREMGenerator(this.renderer);
       this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      this.scene.environmentIntensity = this.isMobile ? 0.24 : 0.30;
       pmrem.dispose();
     }
 
     this.camera = new THREE.PerspectiveCamera(60, width / height, 0.15, this.isMobile ? 380 : 520);
 
-    this.hemiLight = new THREE.HemisphereLight(0xe0f2fe, 0x223815, this.isMobile ? 0.72 : 0.64);
+    this.hemiLight = new THREE.HemisphereLight(0x68809e, 0x0e1014, this.isMobile ? 0.26 : 0.22);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff0cc, 3.35);
+    this.sunLight = new THREE.DirectionalLight(0xe8cfa0, 2.75);
     this.sunLight.position.set(-26, 34, -32);
-    this.sunLight.castShadow = !this.isSoftwareGl;
-    const shadowSize = this.shadowUpscale
-      ? this.isMobile
-        ? 2048
-        : 4096
-      : this.isMobile
-        ? 1024
-        : 2048;
+    this.sunLight.castShadow = shadowsEnabled;
+    const shadowSize =
+      this.graphicsSettings.shadowQuality === '4k'
+        ? this.isMobile
+          ? 2048
+          : 4096
+        : this.graphicsSettings.shadowQuality === '2k'
+          ? this.isMobile
+            ? 1024
+            : 2048
+          : 1024;
     this.sunLight.shadow.mapSize.set(shadowSize, shadowSize);
-    const d = this.isMobile ? 21 : 26;
+    const d = this.isMobile ? 18 : 21;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.camera.near = 2;
-    this.sunLight.shadow.camera.far = 125;
-    this.sunLight.shadow.radius = this.isMobile ? 1.0 : 1.5;
+    this.sunLight.shadow.camera.far = 115;
+    this.sunLight.shadow.radius = this.isMobile ? 1.4 : 2.1;
     this.sunLight.shadow.bias = -0.00022;
-    this.sunLight.shadow.normalBias = 0.016;
+    this.sunLight.shadow.normalBias = 0.015;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.36);
+    const rimLight = new THREE.DirectionalLight(0x6c88ab, 0.18);
     rimLight.position.set(28, 18, 30);
     this.scene.add(rimLight);
 
@@ -1284,7 +1432,7 @@ export class BlocklandWorld {
       this.pooledLights.push(pl);
     }
 
-    const maxAniso = this.isMobile ? 2 : this.renderer.capabilities.getMaxAnisotropy();
+    const maxAniso = this.isMobile ? 4 : Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
     this.textures = createProceduralTextures(maxAniso);
 
     this.env = buildWorldEnvironment(this.textures, {
@@ -1293,6 +1441,8 @@ export class BlocklandWorld {
       initialX: this.px,
       initialZ: this.pz,
       initialChoppedTrees: this.initialChoppedTrees,
+      initialPreset: this.graphicsSettings.preset,
+      initialGrassDensity: this.graphicsSettings.grassDensity,
     });
     this.scene.add(this.env.group);
     if (this.trampledTrailPoints.length > 0) {
@@ -1438,7 +1588,7 @@ export class BlocklandWorld {
         visual: caveVisual,
         lightAnchors,
       });
-      const caveChestPos = fromCaveLocal(cavePathCenterX(-43.0) - 2.4, -43.0, site);
+      const caveChestPos = fromCaveLocal(cavePathCenterX(-66.0) - 4.2, -66.0, site);
       this.createChest(`cave_${site.id}`, caveChestPos.x, caveChestPos.z, site.rot + 0.45);
     }
 
@@ -1669,6 +1819,12 @@ export class BlocklandWorld {
     this.playerRig.root.rotation.y = this.playerYaw;
     this.scene.add(this.playerRig.root);
 
+    this.horseRig = buildHorseMount(this.textures);
+    this.horseY = this.walkableHeightWithBuilds(this.horseX, this.horseZ);
+    this.horseRig.root.position.set(this.horseX, this.horseY, this.horseZ);
+    this.horseRig.root.rotation.y = this.horseYaw;
+    this.scene.add(this.horseRig.root);
+
     this.respawnAuraRing = new THREE.Mesh(
       new THREE.TorusGeometry(1.15, 0.08, 10, 28),
       new THREE.MeshBasicMaterial({
@@ -1712,48 +1868,102 @@ export class BlocklandWorld {
 
     this.shockwaveGeo.rotateX(-Math.PI / 2);
 
-    if (!this.isSoftwareGl && (this.dofEnabled || this.graphicsSettings.bloomEnabled)) {
+    if (!this.isSoftwareGl && (this.graphicsSettings.preset !== 'low' || this.dofEnabled || this.graphicsSettings.bloomEnabled)) {
       this.ensureComposer();
     } else {
       this.renderer.compile(this.scene, this.camera);
     }
   }
 
+  private ensureSceneRenderTarget(rtW: number, rtH: number): THREE.WebGLRenderTarget {
+    if (this.sceneRT && this.sceneRT.width === rtW && this.sceneRT.height === rtH && this.sceneRT.depthTexture) {
+      return this.sceneRT;
+    }
+    if (this.sceneRT) {
+      this.sceneRT.depthTexture?.dispose();
+      this.sceneRT.dispose();
+      this.sceneRT = null;
+    }
+    const depthTex = new THREE.DepthTexture(rtW, rtH, THREE.UnsignedIntType);
+    depthTex.format = THREE.DepthFormat;
+    depthTex.minFilter = THREE.NearestFilter;
+    depthTex.magFilter = THREE.NearestFilter;
+    this.sceneRT = new THREE.WebGLRenderTarget(rtW, rtH, {
+      type: THREE.HalfFloatType,
+      depthBuffer: true,
+      depthTexture: depthTex,
+    });
+    return this.sceneRT;
+  }
+
+  private syncPostProcessingSize(width: number, height: number) {
+    if (!this.composer) return;
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    const pr = this.renderer.getPixelRatio();
+    const rtW = Math.max(1, Math.floor(w * pr));
+    const rtH = Math.max(1, Math.floor(h * pr));
+    const sceneRT = this.ensureSceneRenderTarget(rtW, rtH);
+    this.composer.setPixelRatio(pr);
+    this.composer.setSize(w, h);
+    this.bloomPass?.resolution.set(Math.max(1, w >> 1), Math.max(1, h >> 1));
+    if (this.sceneCopyPass) {
+      this.sceneCopyPass.uniforms['tScene'].value = sceneRT.texture;
+    }
+    if (this.dofPass) {
+      this.dofPass.uniforms['tDepth'].value = sceneRT.depthTexture;
+      this.dofPass.uniforms['uNear'].value = this.camera.near;
+      this.dofPass.uniforms['uFar'].value = this.camera.far;
+      this.dofPass.uniforms['uTexel'].value.set(1 / w, 1 / h);
+    }
+    if (this.godRayPass) {
+      this.godRayPass.uniforms['tDepth'].value = sceneRT.depthTexture;
+    }
+  }
+
   private ensureComposer() {
     if (this.composer || this.isSoftwareGl) return;
-    const width = this.container.clientWidth || window.innerWidth;
-    const height = this.container.clientHeight || window.innerHeight;
-    this.composer = new EffectComposer(this.renderer);
+    const width = Math.max(1, this.container.clientWidth || window.innerWidth);
+    const height = Math.max(1, this.container.clientHeight || window.innerHeight);
     const pr = this.renderer.getPixelRatio();
+    const rtW = Math.max(1, Math.floor(width * pr));
+    const rtH = Math.max(1, Math.floor(height * pr));
+
+    const sceneRT = this.ensureSceneRenderTarget(rtW, rtH);
+    const swapTemplate = new THREE.WebGLRenderTarget(rtW, rtH, {
+      type: THREE.HalfFloatType,
+      depthBuffer: false,
+    });
+    this.composer = new EffectComposer(this.renderer, swapTemplate);
     this.composer.setPixelRatio(pr);
     this.composer.setSize(width, height);
 
-    const rtW = Math.max(1, Math.floor(width * pr));
-    const rtH = Math.max(1, Math.floor(height * pr));
-    this.composer.renderTarget1.depthBuffer = true;
-    this.composer.renderTarget2.depthBuffer = true;
-    this.composer.renderTarget1.depthTexture = new THREE.DepthTexture(rtW, rtH);
-    this.composer.renderTarget2.depthTexture = new THREE.DepthTexture(rtW, rtH);
-
-    const renderPass = new RenderPass(this.scene, this.camera);
-    this.composer.addPass(renderPass);
+    this.sceneCopyPass = new ShaderPass(SceneBlitShader);
+    this.sceneCopyPass.uniforms['tScene'].value = sceneRT.texture;
+    this.composer.addPass(this.sceneCopyPass);
 
     this.dofPass = new ShaderPass(FastDofShader);
     this.dofPass.enabled = this.dofEnabled;
-    this.dofPass.uniforms['tDepth'].value =
-      this.composer.readBuffer.depthTexture ?? this.composer.renderTarget2.depthTexture;
+    this.dofPass.uniforms['tDepth'].value = sceneRT.depthTexture;
     this.dofPass.uniforms['uNear'].value = this.camera.near;
     this.dofPass.uniforms['uFar'].value = this.camera.far;
-    this.dofPass.uniforms['uTexel'].value.set(1 / Math.max(1, width), 1 / Math.max(1, height));
+    this.dofPass.uniforms['uTexel'].value.set(1 / width, 1 / height);
     this.composer.addPass(this.dofPass);
+
+    this.godRayPass = new ShaderPass(AtmosphereGodRayShader);
+    this.godRayPass.enabled = this.graphicsSettings.preset !== 'low';
+    this.godRayPass.uniforms['tDepth'].value = sceneRT.depthTexture;
+    this.godRayPass.uniforms['uSamples'].value = this.isMobile ? 8 : 12;
+    this.composer.addPass(this.godRayPass);
 
     if (!this.isMobile) {
       this.bloomPass = new UnrealBloomPass(
         new THREE.Vector2(Math.max(1, width >> 1), Math.max(1, height >> 1)),
-        0.24,
-        0.42,
-        0.86,
+        0.28,
+        0.48,
+        0.82,
       );
+      this.bloomPass.enabled = this.graphicsSettings.bloomEnabled;
       this.composer.addPass(this.bloomPass);
     }
 
@@ -1766,12 +1976,12 @@ export class BlocklandWorld {
     if (this.isSoftwareGl) {
       this.renderer.setPixelRatio(1);
     } else if (this.isMobile) {
-      const cap = this.ecoMode ? 1.0 : 1.35;
+      const cap = this.ecoMode ? 0.88 : this.graphicsSettings.renderScale > 1 ? 1.08 : 1.0;
       const desired = Math.min(window.devicePixelRatio * this.graphicsSettings.renderScale, cap);
       this.renderer.setPixelRatio(Math.max(0.6, desired));
     } else {
-      const cap = this.ecoMode ? 1.35 : 1.85;
-      const mult = this.shadowUpscale && !this.ecoMode ? 1.15 : 1.0;
+      const cap = this.ecoMode ? 0.95 : this.graphicsSettings.renderScale > 1 ? 1.25 : 1.1;
+      const mult = this.shadowUpscale && !this.ecoMode ? 1.08 : 1.0;
       const desired = Math.min(window.devicePixelRatio * mult * this.graphicsSettings.renderScale, cap);
       this.renderer.setPixelRatio(Math.max(0.6, desired));
     }
@@ -1803,22 +2013,18 @@ export class BlocklandWorld {
       }
     }
 
-    if (!this.composer && !this.isSoftwareGl && (next.dofEnabled || next.bloomEnabled)) {
+    if (!this.composer && !this.isSoftwareGl && (next.preset !== 'low' || next.dofEnabled || next.bloomEnabled)) {
       this.ensureComposer();
     }
     if (this.composer) {
       const w = this.container.clientWidth || window.innerWidth;
       const h = this.container.clientHeight || window.innerHeight;
-      this.composer.setPixelRatio(this.renderer.getPixelRatio());
-      this.composer.setSize(w, h);
-      this.bloomPass?.resolution.set(Math.max(1, w >> 1), Math.max(1, h >> 1));
+      this.syncPostProcessingSize(w, h);
       if (this.dofPass) {
         this.dofPass.enabled = next.dofEnabled;
-        const activeDepth =
-          this.composer.readBuffer.depthTexture ?? this.composer.renderTarget2.depthTexture;
-        if (activeDepth) {
-          this.dofPass.uniforms['tDepth'].value = activeDepth;
-        }
+      }
+      if (this.godRayPass) {
+        this.godRayPass.enabled = next.preset !== 'low';
       }
       if (this.bloomPass) {
         this.bloomPass.enabled = next.bloomEnabled;
@@ -1833,9 +2039,9 @@ export class BlocklandWorld {
         this.renderer.shadowMap.enabled = true;
         this.sunLight.castShadow = true;
         this.renderer.shadowMap.type =
-          next.preset === 'low' || next.preset === 'medium' || this.isMobile
-            ? THREE.PCFShadowMap
-            : THREE.PCFSoftShadowMap;
+          next.preset === 'high' || next.preset === 'ultra'
+            ? THREE.PCFSoftShadowMap
+            : THREE.PCFShadowMap;
         const size =
           next.shadowQuality === '4k' ? 4096 : next.shadowQuality === '2k' ? 2048 : 1024;
         if (this.sunLight.shadow.mapSize.x !== size) {
@@ -1883,6 +2089,13 @@ export class BlocklandWorld {
     this.py = Math.max(this.py, this.walkableHeightWithBuilds(this.px, this.pz));
     this.playerRig.root.position.set(this.px, this.py, this.pz);
     this.playerRig.root.rotation.y = this.playerYaw;
+    this.horseMounted = false;
+    this.playerRig.leftLeg.rotation.set(0, 0, 0);
+    this.playerRig.rightLeg.rotation.set(0, 0, 0);
+    this.horseX = this.px - 4.2;
+    this.horseZ = this.pz - 0.8;
+    this.horseY = this.walkableHeightWithBuilds(this.horseX, this.horseZ);
+    this.horseRig.root.position.set(this.horseX, this.horseY, this.horseZ);
     this.syncAmbientSound();
     this.emitHud();
   }
@@ -1943,6 +2156,14 @@ export class BlocklandWorld {
     const ry = groundHeightAt(rx, rz);
     rangerVis.root.position.set(rx, ry, rz);
     this.scene.add(rangerVis.root);
+    this.freezeStaticHierarchy(rangerVis.root, [
+      rangerVis.body,
+      rangerVis.head,
+      rangerVis.leftArm,
+      rangerVis.rightArm,
+      rangerVis.leftLeg,
+      rangerVis.rightLeg,
+    ]);
     this.peacefulMobs.push({
       id: this.nextMobId++,
       kind: 'villager',
@@ -1980,6 +2201,14 @@ export class BlocklandWorld {
       vis.root.position.set(p.x, y, p.z);
       vis.root.rotation.y = site.rot;
       this.scene.add(vis.root);
+      this.freezeStaticHierarchy(vis.root, [
+        vis.body,
+        vis.head,
+        vis.leftArm,
+        vis.rightArm,
+        vis.leftLeg,
+        vis.rightLeg,
+      ]);
       this.peacefulMobs.push({
         id: this.nextMobId++,
         kind,
@@ -2032,6 +2261,14 @@ export class BlocklandWorld {
     const ey = groundHeightAt(ex, ez);
     expVis.root.position.set(ex, ey, ez);
     this.scene.add(expVis.root);
+    this.freezeStaticHierarchy(expVis.root, [
+      expVis.body,
+      expVis.head,
+      expVis.leftArm,
+      expVis.rightArm,
+      expVis.leftLeg,
+      expVis.rightLeg,
+    ]);
     this.peacefulMobs.push({
       id: this.nextMobId++,
       kind: 'explorer',
@@ -2102,6 +2339,17 @@ export class BlocklandWorld {
     const maxHp = kind === 'deer' ? 48 : 38;
     vis.root.position.set(x, y, z);
     this.scene.add(vis.root);
+    this.freezeStaticHierarchy(vis.root, [
+      vis.body,
+      vis.head,
+      vis.legFL,
+      vis.legFR,
+      vis.legBL,
+      vis.legBR,
+      vis.tail,
+      vis.hpBarBg,
+      vis.hpBarFill,
+    ]);
     this.peacefulMobs.push({
       id: this.nextMobId++,
       kind,
@@ -2218,10 +2466,10 @@ export class BlocklandWorld {
     }
 
     for (const cave of CAVE_SITES) {
-      const oreSpot = fromCaveLocal(cavePathCenterX(-14.0) + 1.85, -14.0, cave);
-      const stoneSpot = fromCaveLocal(cavePathCenterX(-27.0) - 1.85, -27.0, cave);
-      const gemSpot = fromCaveLocal(cavePathCenterX(-40.5) + 3.2, -40.5, cave);
-      const deepOreSpot = fromCaveLocal(cavePathCenterX(-44.2) + 2.5, -44.2, cave);
+      const oreSpot = fromCaveLocal(cavePathCenterX(-20.0) + 2.8, -20.0, cave);
+      const stoneSpot = fromCaveLocal(cavePathCenterX(-38.0) - 2.9, -38.0, cave);
+      const gemSpot = fromCaveLocal(cavePathCenterX(-56.0) + 5.2, -56.0, cave);
+      const deepOreSpot = fromCaveLocal(cavePathCenterX(-64.5) + 4.4, -64.5, cave);
       spots.push({ kind: 'iron', x: oreSpot.x, z: oreSpot.z });
       spots.push({ kind: 'stone', x: stoneSpot.x, z: stoneSpot.z });
       spots.push({ kind: 'essence', x: gemSpot.x, z: gemSpot.z });
@@ -2275,6 +2523,7 @@ export class BlocklandWorld {
     dom.addEventListener('pointerenter', this.onPointerEnter);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerUp);
     dom.addEventListener('wheel', this.onWheel, { passive: false });
     dom.addEventListener('contextmenu', this.onContextMenu);
     dom.addEventListener('webglcontextlost', this.onWebglLost);
@@ -2324,22 +2573,13 @@ export class BlocklandWorld {
 
   private onResize = () => {
     if (this.disposed) return;
-    const w = this.container.clientWidth || window.innerWidth;
-    const h = this.container.clientHeight || window.innerHeight;
+    const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     if (this.composer) {
-      this.composer.setSize(w, h);
-      this.bloomPass?.resolution.set(Math.max(1, w >> 1), Math.max(1, h >> 1));
-      if (this.dofPass) {
-        const activeDepth =
-          this.composer.readBuffer.depthTexture ?? this.composer.renderTarget2.depthTexture;
-        if (activeDepth) {
-          this.dofPass.uniforms['tDepth'].value = activeDepth;
-        }
-        this.dofPass.uniforms['uTexel'].value.set(1 / Math.max(1, w), 1 / Math.max(1, h));
-      }
+      this.syncPostProcessingSize(w, h);
     }
   };
 
@@ -2377,10 +2617,16 @@ export class BlocklandWorld {
       this.cycleBuildPiece();
     } else if (e.code === 'KeyG' && this.activeWeapon === 'builder') {
       this.cycleBuildPiece();
+    } else if (e.code === 'KeyG') {
+      this.setWeapon('rake');
     } else if (e.code === 'KeyT' && this.activeWeapon === 'builder') {
       this.rotateBuildPiece();
+    } else if (e.code === 'KeyT') {
+      this.toggleDayNight();
     } else if (e.code === 'KeyH' && this.activeWeapon === 'builder') {
       this.cycleBuildFloor(1);
+    } else if (e.code === 'KeyH') {
+      this.toggleMountHorse();
     } else if ((e.code === 'BracketRight' || e.code === 'PageUp') && this.activeWeapon === 'builder') {
       e.preventDefault();
       this.setBuildFloor(this.buildFloorLevel === 0 ? 2 : Math.min(6, this.buildFloorLevel + 1));
@@ -2492,7 +2738,13 @@ export class BlocklandWorld {
       this.setBlocking(false);
     }
     if (this.dragPointerId !== null && e.pointerId !== this.dragPointerId) return;
-    if (this.isDraggingCam && !this.dragMoved && this.phase === 'playing' && e.pointerType !== 'touch') {
+    if (
+      e.type !== 'pointercancel' &&
+      this.isDraggingCam &&
+      !this.dragMoved &&
+      this.phase === 'playing' &&
+      e.pointerType !== 'touch'
+    ) {
       if (e.button === 0) this.triggerAttack();
     }
     this.isDraggingCam = false;
@@ -2515,6 +2767,11 @@ export class BlocklandWorld {
     this.phase = 'dying';
     this.deathAnimTimer = 1.25;
     this.blocking = false;
+    if (this.horseMounted) {
+      this.horseMounted = false;
+      this.playerRig.leftLeg.rotation.set(0, 0, 0);
+      this.playerRig.rightLeg.rotation.set(0, 0, 0);
+    }
     this.pvx = 0;
     this.pvz = 0;
     if (this.pointerLocked) document.exitPointerLock?.();
@@ -2537,11 +2794,18 @@ export class BlocklandWorld {
     this.pvy = 0;
     this.pvz = 0;
     this.blocking = false;
+    this.horseMounted = false;
     this.phase = 'playing';
     this.deathAnimTimer = 0;
     this.respawnAnimTimer = 1.45;
     this.playerRig.bodyTilt.rotation.set(0, 0, 0);
-    this.playerRig.bodyTilt.position.y = 0;
+    this.playerRig.bodyTilt.position.set(0, 0, 0);
+    this.playerRig.leftLeg.rotation.set(0, 0, 0);
+    this.playerRig.rightLeg.rotation.set(0, 0, 0);
+    this.horseX = this.px - 4.5;
+    this.horseZ = this.pz - 0.8;
+    this.horseY = this.walkableHeightWithBuilds(this.horseX, this.horseZ);
+    this.horseRig.root.position.set(this.horseX, this.horseY, this.horseZ);
     this.spawnBurst(this.px, this.py + 1.0, this.pz, 0x34d399, 26);
     this.spawnBurst(this.px, this.py + 1.4, this.pz, 0xfef08a, 14);
     this.spawnShockwave(this.px, this.py + 0.12, this.pz, 0x34d399, 4.2, 0.72);
@@ -2564,6 +2828,12 @@ export class BlocklandWorld {
     soundEngine.unlock();
     if (this.phase === 'dead' || this.phase === 'dying' || this.phase === 'victory') return;
     if (this.phase === 'title') this.phase = 'playing';
+    if (this.horseMounted) {
+      this.horseMounted = false;
+      this.playerRig.bodyTilt.position.set(0, 0, 0);
+      this.playerRig.leftLeg.rotation.set(0, 0, 0);
+      this.playerRig.rightLeg.rotation.set(0, 0, 0);
+    }
     const front = fromCabinLocal(0, 6.2);
     this.px = front.x;
     this.pz = front.z;
@@ -2573,6 +2843,10 @@ export class BlocklandWorld {
     this.pvy = 0;
     this.pvz = 0;
     this.playerYaw = CABIN_ROT + Math.PI;
+    this.horseX = this.px - 3.6;
+    this.horseZ = this.pz + 2.4;
+    this.horseY = this.walkableHeightWithBuilds(this.horseX, this.horseZ);
+    this.horseRig.root.position.set(this.horseX, this.horseY, this.horseZ);
     this.pushFeed('Телепорт до входу в хатинку');
     this.emitHud();
   }
@@ -2588,6 +2862,12 @@ export class BlocklandWorld {
     this.pvx = 0;
     this.pvy = 0;
     this.pvz = 0;
+    if (!this.horseMounted) {
+      this.horseX = this.px - riverHalfWidthAt(this.pz) - 3.0;
+      this.horseZ = this.pz;
+      this.horseY = this.walkableHeightWithBuilds(this.horseX, this.horseZ);
+      this.horseRig.root.position.set(this.horseX, this.horseY, this.horseZ);
+    }
     this.pushFeed('Стрибок у річку');
     this.emitHud();
   }
@@ -2626,6 +2906,18 @@ export class BlocklandWorld {
     this.multiplayer?.sendWorldEnv(this.season, this.weather);
     this.pushFeed(`Погода: ${WEATHER_LABELS[this.weather][this.season]}`);
     this.saveGameNow(true);
+    this.emitHud();
+  }
+
+  public toggleDayNight() {
+    soundEngine.unlock();
+    const goingNight = this.daylightFactor >= 0.45;
+    this.celestialAngle = goingNight ? Math.PI * 1.48 : Math.PI * 0.44;
+    this.lastShadowPx = 99999;
+    this.lastShadowPz = 99999;
+    this.updateAtmosphere(0, this.clock.elapsedTime, true);
+    this.renderer.shadowMap.needsUpdate = true;
+    this.pushFeed(goingNight ? 'Час доби: Зоряна Ніч' : 'Час доби: Сонячний День');
     this.emitHud();
   }
 
@@ -3129,19 +3421,79 @@ export class BlocklandWorld {
     this.touchSprint = sprint;
   }
 
+  public toggleMountHorse() {
+    soundEngine.unlock();
+    if (this.phase === 'title') this.startGame();
+    if (this.phase !== 'playing') return;
+
+    if (this.horseMounted) {
+      this.horseMounted = false;
+      this.horseX = this.px;
+      this.horseZ = this.pz;
+      this.horseY = this.walkableHeightWithBuilds(this.horseX, this.horseZ, this.py);
+      this.horseYaw = this.playerYaw;
+      const sideX = this.px + Math.cos(this.horseYaw) * 1.55;
+      const sideZ = this.pz - Math.sin(this.horseYaw) * 1.55;
+      const [safeX, safeZ] = this.resolveCollisions(sideX, sideZ, 0.56, true, this.py);
+      this.px = safeX;
+      this.pz = safeZ;
+      this.py = this.walkableHeightWithBuilds(this.px, this.pz, this.py);
+      this.playerRig.bodyTilt.position.set(0, 0, 0);
+      this.playerRig.bodyTilt.rotation.set(0, 0, 0);
+      this.playerRig.leftLeg.rotation.set(0, 0, 0);
+      this.playerRig.rightLeg.rotation.set(0, 0, 0);
+      soundEngine.playPickup();
+      this.pushFeed('Ви злізли з бойового коня');
+      this.emitHud();
+      return;
+    }
+
+    if (this.insideCabin || this.insideCave) {
+      this.pushFeed('У приміщенні або печері не можна осідлати коня — вийдіть надвір!');
+      this.emitHud();
+      return;
+    }
+
+    const dist = Math.hypot(this.px - this.horseX, this.pz - this.horseZ);
+    if (dist > 5.5) {
+      const sx = this.px + Math.sin(this.playerYaw + Math.PI * 0.45) * 1.4;
+      const sz = this.pz + Math.cos(this.playerYaw + Math.PI * 0.45) * 1.4;
+      const [hx, hz] = this.resolveCollisions(sx, sz, 0.88, true, this.py);
+      this.horseX = hx;
+      this.horseZ = hz;
+      this.horseY = this.walkableHeightWithBuilds(hx, hz, this.py);
+      this.horseYaw = this.playerYaw;
+      this.spawnBurst(hx, this.horseY + 0.9, hz, 0xfbbf24, 14);
+      this.spawnShockwave(hx, this.horseY + 0.08, hz, 0xf59e0b, 2.6, 0.45);
+    }
+
+    this.horseMounted = true;
+    this.px = this.horseX;
+    this.pz = this.horseZ;
+    this.py = this.walkableHeightWithBuilds(this.px, this.pz, this.py);
+    this.horseYaw = this.playerYaw;
+    soundEngine.playJump();
+    this.spawnBurst(this.px, this.py + 0.5, this.pz, 0xd97706, 10);
+    this.pushFeed('Ви верхи на бойовому коні! (Shift — галоп, H — злізти)');
+    this.emitHud();
+  }
+
   public jump() {
     soundEngine.unlock();
     if (this.phase === 'title') this.startGame();
     if (this.phase !== 'playing') return;
     if (this.inWater) {
-      this.pvy = 6.2;
+      this.pvy = this.horseMounted ? 7.2 : 6.2;
       soundEngine.playSplash();
       return;
     }
     if (this.grounded) {
-      this.pvy = 9.4;
+      this.pvy = this.horseMounted ? 11.4 : 9.4;
       this.grounded = false;
       soundEngine.playJump();
+      if (this.horseMounted) {
+        this.spawnBurst(this.px, this.py + 0.18, this.pz, 0xa8a29e, 7);
+      }
       this.spawnJumpCoins();
     } else if (this.gameMode === 'creative') {
       this.pvy = 9.2;
@@ -3553,6 +3905,7 @@ export class BlocklandWorld {
         'weapon_bow',
         'tool_axe',
         'tool_pickaxe',
+        'tool_rake',
         'builder_tool',
       ];
       for (const u of starterUpgrades) this.upgrades.add(u);
@@ -3777,6 +4130,12 @@ export class BlocklandWorld {
         this.pushFeed('Тарас: «У Руїнах чатує Тіньовий Лицар — парируйте щитом його удари!» (+35 витр.)');
       }
       this.emitHud();
+      return;
+    }
+
+    // 7. Mount nearby horse when pressing E
+    if (!this.horseMounted && Math.hypot(this.px - this.horseX, this.pz - this.horseZ) < 4.5) {
+      this.toggleMountHorse();
     }
   }
 
@@ -3817,6 +4176,26 @@ export class BlocklandWorld {
         : this.walkableHeightWithBuilds(x, z, groundHeightAt(x, z));
     visual.root.position.set(x, y, z);
     this.scene.add(visual.root);
+    this.freezeStaticHierarchy(visual.root, [
+      visual.body,
+      visual.head,
+      visual.leftArm,
+      visual.rightArm,
+      visual.leftLeg,
+      visual.rightLeg,
+      visual.legFL,
+      visual.legFR,
+      visual.legBL,
+      visual.legBR,
+      visual.wingL,
+      visual.wingR,
+      visual.tail,
+      visual.jaw,
+      visual.aura,
+      visual.hpBarBg,
+      visual.hpBarFill,
+      ...(visual.extraLimbs ?? []),
+    ]);
 
     const scaleBoost = 1 + (this.wave - 1) * 0.14;
     const maxHp = Math.round(def.maxHp * scaleBoost);
@@ -3846,14 +4225,14 @@ export class BlocklandWorld {
   private spawnCaveGuards() {
     for (const cave of CAVE_SITES) {
       if (this.mobs.some((m) => m.caveId === cave.id)) continue;
-      const midPos = fromCaveLocal(cavePathCenterX(-18.0), -18.0, cave);
+      const midPos = fromCaveLocal(cavePathCenterX(-26.0), -26.0, cave);
       this.spawnMobAt(
         cave.id === 'bear_grotto' ? 'wolf' : 'giant_spider',
         midPos.x,
         midPos.z,
         cave.id,
       );
-      const deepPos = fromCaveLocal(cavePathCenterX(-37.0), -37.0, cave);
+      const deepPos = fromCaveLocal(cavePathCenterX(-58.0), -58.0, cave);
       const deepKind: MobKind =
         cave.id === 'bear_grotto'
           ? 'skeleton'
@@ -4151,6 +4530,22 @@ export class BlocklandWorld {
       this.spawnBurst(this.px + aimX * 1.5, this.py + 1.2, this.pz + aimZ * 1.5, 0xfb923c, 5);
       this.hitMobsInArc(this.px, this.pz, aimX, aimZ, w.range, 0.25, w.damage, w.knockback, 0xfb923c);
       this.hitResourceNodesNear(this.px + aimX * 1.4, this.pz + aimZ * 1.4, 2.5);
+    } else if (w.id === 'rake') {
+      const targetX = this.px + aimX * 1.45;
+      const targetZ = this.pz + aimZ * 1.45;
+      const cleared = this.clearTrampledTrailsNear(targetX, targetZ, 2.75);
+      soundEngine.playRakeSweep();
+      this.spawnBurst(targetX, this.py + 0.35, targetZ, 0x4ade80, cleared > 0 ? 12 : 6);
+      if (cleared > 0) {
+        this.spawnShockwave(targetX, this.py + 0.14, targetZ, 0x4ade80, 3.2, 0.36);
+        this.nearTrailCount = this.countTrampledTrailsNear(targetX, targetZ, 2.75);
+        this.pushFeed(`Прибрано стежок: ${cleared} (траву відновлено)`);
+        this.saveGameNow(true);
+        this.emitHud();
+      } else {
+        this.hitMobsInArc(this.px, this.pz, aimX, aimZ, w.range, 0.25, w.damage, w.knockback, 0x4ade80);
+        this.hitResourceNodesNear(targetX, targetZ, 2.3);
+      }
     } else if (isHeavySlam) {
       soundEngine.playHammerSlam();
       const impactX = this.px + aimX * 1.75;
@@ -5444,11 +5839,17 @@ export class BlocklandWorld {
 
       this.renderCount++;
       if (!this.isSoftwareGl && this.renderer.shadowMap.enabled && this.sunLight.castShadow) {
-        const updateEvery = this.isMobile ? 4 : this.ecoMode ? 4 : 3;
+        const updateEvery = this.isMobile
+          ? 5
+          : this.ecoMode
+            ? 5
+            : this.graphicsSettings.preset === 'ultra'
+              ? 3
+              : 2;
         const movedSq =
           (this.px - this.lastShadowPx) * (this.px - this.lastShadowPx) +
           (this.pz - this.lastShadowPz) * (this.pz - this.lastShadowPz);
-        if (this.renderCount % updateEvery === 1 || movedSq > 0.36) {
+        if (this.renderCount % updateEvery === 1 || (movedSq > 2.25 && (this.renderCount & 1) === 0)) {
           this.renderer.shadowMap.needsUpdate = true;
           this.lastShadowPx = this.px;
           this.lastShadowPz = this.pz;
@@ -5458,21 +5859,53 @@ export class BlocklandWorld {
       const usePostProcessing =
         !this.isSoftwareGl &&
         Boolean(this.composer) &&
-        (this.dofEnabled || this.graphicsSettings.bloomEnabled);
+        Boolean(this.sceneRT) &&
+        (this.graphicsSettings.preset !== 'low' || this.dofEnabled || this.graphicsSettings.bloomEnabled);
 
-      if (!usePostProcessing || !this.composer) {
+      if (!usePostProcessing || !this.composer || !this.sceneRT) {
         this.renderer.render(this.scene, this.camera);
       } else {
         try {
-          if (this.dofPass && this.dofEnabled && this.composer.readBuffer.depthTexture) {
-            this.dofPass.uniforms['tDepth'].value = this.composer.readBuffer.depthTexture;
+          this.renderer.setRenderTarget(this.sceneRT);
+          this.renderer.clear();
+          this.renderer.render(this.scene, this.camera);
+          this.renderer.setRenderTarget(null);
+
+          if (this.sceneCopyPass) {
+            this.sceneCopyPass.uniforms['tScene'].value = this.sceneRT.texture;
+          }
+          if (this.dofPass && this.dofEnabled) {
+            this.dofPass.uniforms['tDepth'].value = this.sceneRT.depthTexture;
+          }
+          if (this.godRayPass && this.godRayPass.enabled) {
+            this.godRayPass.uniforms['tDepth'].value = this.sceneRT.depthTexture;
+            const activeSkyDir = this.daylightFactor > 0.22 ? this.sunDir : this.moonDir;
+            this.camera.getWorldDirection(_camFwd);
+            const lookDot = _camFwd.dot(activeSkyDir);
+            const skyElev = Math.max(0, activeSkyDir.y);
+            const clearFac = this.weather === 'rain' ? 0.18 : this.weather === 'fog' ? 0.26 : 1.0;
+            if (!this.insideCave && lookDot > 0.05 && skyElev > 0.04) {
+              _sunWorldPos.copy(this.camera.position).addScaledVector(activeSkyDir, 220);
+              _sunNdc.copy(_sunWorldPos).project(this.camera);
+              const uvX = _sunNdc.x * 0.5 + 0.5;
+              const uvY = _sunNdc.y * 0.5 + 0.5;
+              (this.godRayPass.uniforms['uLightUv'].value as THREE.Vector2).set(uvX, uvY);
+              const baseStrength = this.daylightFactor > 0.22 ? 0.32 : 0.16;
+              this.godRayPass.uniforms['uExposure'].value =
+                baseStrength *
+                THREE.MathUtils.clamp((lookDot - 0.05) / 0.55, 0, 1) *
+                THREE.MathUtils.clamp(skyElev / 0.22, 0, 1) *
+                clearFac;
+              (this.godRayPass.uniforms['uLightColor'].value as THREE.Color).copy(
+                this.sunLight.color,
+              );
+            } else {
+              this.godRayPass.uniforms['uExposure'].value = 0;
+            }
           }
           this.composer.render();
         } catch {
-          this.composer.dispose();
-          this.composer = null;
-          this.dofPass = null;
-          this.bloomPass = null;
+          this.renderer.setRenderTarget(null);
           this.renderer.render(this.scene, this.camera);
         }
       }
@@ -5487,78 +5920,116 @@ export class BlocklandWorld {
     tick();
   }
 
-  private updateAtmosphere(dt: number, elapsed: number) {
-    this.autoWeatherTimer -= dt;
-    if (this.autoWeatherTimer <= 0) {
-      this.autoWeatherTimer = WEATHER_DURATION_SEC;
-      const idx = WEATHERS_ORDER.indexOf(this.weather);
-      this.weather = WEATHERS_ORDER[(idx + 1) % WEATHERS_ORDER.length];
-      this.syncAmbientSound();
-      this.pushFeed(`Зміна погоди: ${WEATHER_LABELS[this.weather][this.season]}`);
+  private updateAtmosphere(dt: number, elapsed: number, snap = false) {
+    if (!snap) {
+      this.autoWeatherTimer -= dt;
+      if (this.autoWeatherTimer <= 0) {
+        this.autoWeatherTimer = WEATHER_DURATION_SEC;
+        const idx = WEATHERS_ORDER.indexOf(this.weather);
+        this.weather = WEATHERS_ORDER[(idx + 1) % WEATHERS_ORDER.length];
+        this.syncAmbientSound();
+        this.pushFeed(`Зміна погоди: ${WEATHER_LABELS[this.weather][this.season]}`);
+      }
+
+      this.autoSeasonTimer -= dt;
+      if (this.autoSeasonTimer <= 0) {
+        this.autoSeasonTimer = SEASON_DURATION_SEC;
+        const idx = SEASONS_ORDER.indexOf(this.season);
+        this.season = SEASONS_ORDER[(idx + 1) % SEASONS_ORDER.length];
+        this.syncAmbientSound();
+        this.pushFeed(`Настала пора року: ${SEASON_LABELS[this.season]}`);
+      }
     }
 
-    this.autoSeasonTimer -= dt;
-    if (this.autoSeasonTimer <= 0) {
-      this.autoSeasonTimer = SEASON_DURATION_SEC;
-      const idx = SEASONS_ORDER.indexOf(this.season);
-      this.season = SEASONS_ORDER[(idx + 1) % SEASONS_ORDER.length];
-      this.syncAmbientSound();
-      this.pushFeed(`Настала пора року: ${SEASON_LABELS[this.season]}`);
+    // Smooth celestial orbit (Day -> Golden Sunset -> Starry Moonlit Night -> Dawn)
+    this.celestialAngle = (this.celestialAngle + (snap ? 0 : dt) * 0.0115) % (Math.PI * 2);
+    const maxSunElev = this.season === 'winter' ? 0.52 : this.season === 'autumn' ? 0.62 : 0.72;
+    const rawSunY = Math.sin(this.celestialAngle) * maxSunElev;
+    const sunHorizX = Math.cos(this.celestialAngle) * 0.82;
+    const sunHorizZ = -0.62 + Math.sin(this.celestialAngle * 0.5) * 0.14;
+    this.sunDir.set(sunHorizX, rawSunY, sunHorizZ).normalize();
+    this.moonDir.copy(this.sunDir).negate();
+
+    const daylight = THREE.MathUtils.clamp((this.sunDir.y + 0.14) / 0.42, 0, 1);
+    this.daylightFactor = daylight;
+
+    // Both Sun (day) and Moon (night) cast real directional shadows
+    if (daylight > 0.22) {
+      this.shadowDir.copy(this.sunDir);
+      this.shadowDir.y = Math.max(0.16, this.shadowDir.y);
+      this.shadowDir.normalize();
+    } else {
+      this.shadowDir.copy(this.moonDir);
+      this.shadowDir.y = Math.max(0.2, this.shadowDir.y);
+      this.shadowDir.normalize();
     }
 
-    // Seasonal sun elevation & gentle drift
-    const elev = this.season === 'winter' ? 0.34 : this.season === 'autumn' ? 0.42 : 0.56;
-    this.sunDir.set(-0.34 + Math.sin(elapsed * 0.015) * 0.08, elev, -0.82).normalize();
-
-    let targetSunInt = this.season === 'winter' ? 2.7 : this.season === 'autumn' ? 3.05 : 3.45;
-    let targetHemiInt = this.isMobile ? 0.72 : 0.64;
-    let targetFogDensity = 0.0042;
+    let targetSunInt = this.season === 'winter' ? 2.35 : this.season === 'autumn' ? 2.55 : 2.85;
+    let targetHemiInt = this.isMobile ? 0.26 : 0.22;
+    let targetFogDensity = 0.0064;
+    this.targetHemiSkyColor.setHex(0x68809e);
+    this.targetHemiGroundColor.setHex(0x0e1014);
 
     const bId = biomeAt(this.px, this.pz);
     if (this.weather === 'rain') {
-      targetSunInt *= 0.48;
-      targetHemiInt *= 0.85;
-      this.targetFogColor.setHex(0x8899a8);
-      targetFogDensity = 0.0068;
-      this.sunLight.color.setHex(0xcbd5e1);
+      targetSunInt *= 0.44;
+      targetHemiInt *= 1.12;
+      this.targetFogColor.setHex(0x2e3742);
+      targetFogDensity = 0.0088;
+      this.targetSunLightColor.setHex(0x94a3b8);
     } else if (this.weather === 'fog') {
-      targetSunInt *= 0.62;
-      targetHemiInt *= 0.96;
-      this.targetFogColor.setHex(0xc8d6e0);
-      targetFogDensity = 0.0125;
-      this.sunLight.color.setHex(0xe2e8f0);
+      targetSunInt *= 0.56;
+      targetHemiInt *= 1.18;
+      this.targetFogColor.setHex(0x525d66);
+      targetFogDensity = 0.0155;
+      this.targetSunLightColor.setHex(0xbcc6d0);
     } else if (bId === 'ashlands') {
-      targetSunInt *= 0.82;
-      this.targetFogColor.setHex(0x474154);
-      targetFogDensity = 0.0066;
-      this.sunLight.color.setHex(0xfda4af);
+      targetSunInt *= 0.80;
+      this.targetFogColor.setHex(0x25202c);
+      targetFogDensity = 0.0082;
+      this.targetSunLightColor.setHex(0xe17c87);
     } else if (bId === 'snow_peaks') {
-      this.targetFogColor.setHex(0xd8ecfa);
-      targetFogDensity = 0.0049;
-      this.sunLight.color.setHex(0xf0f9ff);
+      this.targetFogColor.setHex(0x627382);
+      targetFogDensity = 0.0072;
+      this.targetSunLightColor.setHex(0xdbe8f5);
     } else if (bId === 'desert') {
-      targetSunInt *= 1.12;
-      this.targetFogColor.setHex(0xf2dfb4);
-      targetFogDensity = 0.0032;
-      this.sunLight.color.setHex(0xffe9a6);
+      targetSunInt *= 1.08;
+      this.targetFogColor.setHex(0x7a684a);
+      targetFogDensity = 0.0052;
+      this.targetSunLightColor.setHex(0xf0cc86);
     } else if (bId === 'golden_steppe') {
-      this.targetFogColor.setHex(0xeee0be);
-      targetFogDensity = 0.0038;
-      this.sunLight.color.setHex(0xffe7a8);
+      this.targetFogColor.setHex(0x706246);
+      targetFogDensity = 0.0058;
+      this.targetSunLightColor.setHex(0xeac882);
     } else if (bId === 'blossom_grove') {
-      this.targetFogColor.setHex(0xebdce8);
-      targetFogDensity = 0.0041;
-      this.sunLight.color.setHex(0xfff1f2);
+      this.targetFogColor.setHex(0x5c5360);
+      targetFogDensity = 0.0062;
+      this.targetSunLightColor.setHex(0xe8d5d8);
     } else if (this.season === 'autumn') {
-      this.targetFogColor.setHex(0xdfd3be);
-      this.sunLight.color.setHex(0xffe0a8);
+      this.targetFogColor.setHex(0x5c4d3e);
+      targetFogDensity = 0.0066;
+      this.targetSunLightColor.setHex(0xebb878);
     } else if (this.season === 'winter') {
-      this.targetFogColor.setHex(0xd6e6f2);
-      targetFogDensity = 0.0048;
-      this.sunLight.color.setHex(0xeef6ff);
+      this.targetFogColor.setHex(0x5b6a78);
+      targetFogDensity = 0.0072;
+      this.targetSunLightColor.setHex(0xd2e0ee);
     } else {
-      this.targetFogColor.setHex(0xcbdde6);
-      this.sunLight.color.setHex(0xfff0cc);
+      this.targetFogColor.setHex(0x45515c);
+      this.targetSunLightColor.setHex(0xe8cfa0);
+    }
+
+    // Golden Hour Warmth + Starry Moonlit Night Transitions
+    const sunLow =
+      Math.max(0, 1 - Math.abs(this.sunDir.y - 0.08) / 0.24) * (this.weather === 'clear' ? 1 : 0.35);
+    const nightFac = Math.max(0, 1 - daylight * 1.25);
+    if (sunLow > 0.01) {
+      this.targetSunLightColor.offsetHSL(-0.04 * sunLow, 0.22 * sunLow, -0.06 * sunLow);
+      this.targetHemiSkyColor.lerp(this.targetSunLightColor, sunLow * 0.25);
+      this.targetFogColor.lerp(this.targetSunLightColor, sunLow * 0.22);
+    }
+    if (nightFac > 0.01) {
+      targetSunInt = THREE.MathUtils.lerp(targetSunInt, 1.05, nightFac);
+      targetHemiInt = THREE.MathUtils.lerp(targetHemiInt, this.isMobile ? 0.21 : 0.17, nightFac);
     }
 
     if (this.graphicsSettings.viewDistance === 'near') {
@@ -5568,15 +6039,50 @@ export class BlocklandWorld {
     }
 
     if (this.insideCave) {
-      targetSunInt *= 0.28;
-      targetHemiInt *= 0.42;
-      this.targetFogColor.setHex(0x161b26);
-      targetFogDensity = Math.max(targetFogDensity, 0.016);
+      targetSunInt *= 0.24;
+      targetHemiInt *= 0.36;
+      this.targetFogColor.setHex(0x10141c);
+      targetFogDensity = Math.max(targetFogDensity, 0.018);
     }
 
-    const k = 1 - Math.exp(-dt * 2.0);
+    const k = snap ? 1 : 1 - Math.exp(-dt * 2.0);
+    if (nightFac > 0.01) {
+      _sunWorldPos.set(0.50, 0.66, 0.94); // cool moonlight tint
+      this.targetSunLightColor.setRGB(
+        THREE.MathUtils.lerp(this.targetSunLightColor.r, 0.50, nightFac * 0.9),
+        THREE.MathUtils.lerp(this.targetSunLightColor.g, 0.66, nightFac * 0.9),
+        THREE.MathUtils.lerp(this.targetSunLightColor.b, 0.95, nightFac * 0.9),
+      );
+      this.targetFogColor.setRGB(
+        THREE.MathUtils.lerp(this.targetFogColor.r, 0.04, nightFac * 0.92),
+        THREE.MathUtils.lerp(this.targetFogColor.g, 0.07, nightFac * 0.92),
+        THREE.MathUtils.lerp(this.targetFogColor.b, 0.14, nightFac * 0.92),
+      );
+      this.targetHemiSkyColor.setRGB(
+        THREE.MathUtils.lerp(this.targetHemiSkyColor.r, 0.14, nightFac * 0.9),
+        THREE.MathUtils.lerp(this.targetHemiSkyColor.g, 0.20, nightFac * 0.9),
+        THREE.MathUtils.lerp(this.targetHemiSkyColor.b, 0.36, nightFac * 0.9),
+      );
+      this.targetHemiGroundColor.setRGB(
+        THREE.MathUtils.lerp(this.targetHemiGroundColor.r, 0.03, nightFac * 0.9),
+        THREE.MathUtils.lerp(this.targetHemiGroundColor.g, 0.04, nightFac * 0.9),
+        THREE.MathUtils.lerp(this.targetHemiGroundColor.b, 0.08, nightFac * 0.9),
+      );
+    }
+
+    this.sunLight.color.lerp(this.targetSunLightColor, k);
+    this.hemiLight.color.lerp(this.targetHemiSkyColor, k);
+    this.hemiLight.groundColor.lerp(this.targetHemiGroundColor, k);
     this.sunLight.intensity = THREE.MathUtils.lerp(this.sunLight.intensity, targetSunInt, k);
     this.hemiLight.intensity = THREE.MathUtils.lerp(this.hemiLight.intensity, targetHemiInt, k);
+    if (this.scene.environment) {
+      const baseEnv = this.isMobile ? 0.24 : 0.30;
+      this.scene.environmentIntensity = THREE.MathUtils.lerp(
+        this.scene.environmentIntensity,
+        this.insideCave ? 0.10 : baseEnv * (0.35 + 0.65 * daylight),
+        k,
+      );
+    }
     if (this.scene.background instanceof THREE.Color) {
       this.scene.background.lerp(this.targetFogColor, k);
     }
@@ -5592,6 +6098,7 @@ export class BlocklandWorld {
       this.sunDir,
       dt,
       elapsed,
+      { moonDir: this.moonDir, daylight, isUnderground: this.insideCave, snap },
     );
   }
 
@@ -5618,7 +6125,7 @@ export class BlocklandWorld {
     }
 
     // Distance-cull buildings, caves, outdoor chests, & resource nodes to slash draw calls
-    const cabinCullSq = this.isMobile ? 160 * 160 : 215 * 215;
+    const cabinCullSq = this.isMobile ? 125 * 125 : 155 * 155;
     for (let idx = 0; idx < this.cabins.length; idx++) {
       const c = this.cabins[idx];
       const dSq = (this.px - c.site.x) ** 2 + (this.pz - c.site.z) ** 2;
@@ -5673,7 +6180,7 @@ export class BlocklandWorld {
       }
     }
 
-    const caveCullSq = this.isMobile ? 165 * 165 : 215 * 215;
+    const caveCullSq = this.isMobile ? 130 * 130 : 160 * 160;
     for (const cave of this.caves) {
       const dSq = (this.px - cave.site.x) ** 2 + (this.pz - cave.site.z) ** 2;
       const visible = dSq < caveCullSq;
@@ -5717,7 +6224,7 @@ export class BlocklandWorld {
     for (const chest of this.chests) {
       if (!chest.indoor) {
         const dSq = (this.px - chest.x) ** 2 + (this.pz - chest.z) ** 2;
-        chest.group.visible = dSq < 125 * 125;
+        chest.group.visible = dSq < 90 * 90;
       }
     }
 
@@ -5731,8 +6238,8 @@ export class BlocklandWorld {
         node.mesh.visible = false;
       } else {
         const dSq = (this.px - node.x) ** 2 + (this.pz - node.z) ** 2;
-        node.mesh.visible = dSq < 135 * 135;
-        if (node.mesh.visible && node.kind === 'essence' && dSq < 85 * 85) {
+        node.mesh.visible = dSq < 95 * 95;
+        if (node.mesh.visible && node.kind === 'essence' && dSq < 75 * 75) {
           node.mesh.rotation.y += dt * 0.5;
         }
       }
@@ -5861,11 +6368,12 @@ export class BlocklandWorld {
     });
 
     this.sunLight.position.set(
-      this.px + this.sunDir.x * 58,
-      this.sunDir.y * 58,
-      this.pz + this.sunDir.z * 58,
+      this.px + this.shadowDir.x * 54,
+      this.py + this.shadowDir.y * 54,
+      this.pz + this.shadowDir.z * 54,
     );
     this.sunLight.target.position.set(this.px, this.py, this.pz);
+    this.sunLight.target.updateMatrixWorld();
 
     let valleyMobsCount = 0;
     let nearbyAmbientMobs = 0;
@@ -5907,7 +6415,7 @@ export class BlocklandWorld {
     }
 
     this.hudThrottle += dt;
-    if (this.hudThrottle >= 0.15) {
+    if (this.hudThrottle >= 0.24) {
       this.hudThrottle = 0;
       this.emitHud();
     }
@@ -5936,19 +6444,19 @@ export class BlocklandWorld {
       }
     };
 
-    const flickerA = 5.2 + Math.sin(elapsed * 12) * 0.85;
-    consider(this.campfirePos.x, this.campfirePos.y + 1.1, this.campfirePos.z, 0xff9238, flickerA, 20);
+    const flickerA = 6.6 + Math.sin(elapsed * 12) * 1.05;
+    consider(this.campfirePos.x, this.campfirePos.y + 1.1, this.campfirePos.z, 0xff8a30, flickerA, 23);
     consider(
       this.villageCampfirePos.x,
       this.villageCampfirePos.y + 1.1,
       this.villageCampfirePos.z,
-      0xff9238,
+      0xff8a30,
       flickerA,
-      20,
+      23,
     );
     for (let i = 0; i < this.extraCampfirePos.length; i++) {
       const fp = this.extraCampfirePos[i];
-      consider(fp.x, fp.y + 1.1, fp.z, 0xff9238, flickerA, 20);
+      consider(fp.x, fp.y + 1.1, fp.z, 0xff8a30, flickerA, 23);
     }
 
     for (let idx = 0; idx < this.cabins.length; idx++) {
@@ -5959,9 +6467,9 @@ export class BlocklandWorld {
         c.hearthWorldX,
         c.hearthWorldY,
         c.hearthWorldZ,
-        0xff9b42,
-        4.6 + Math.cos(elapsed * 10 + idx) * 0.75,
-        16,
+        0xff963a,
+        5.8 + Math.cos(elapsed * 10 + idx) * 0.85,
+        18,
       );
     }
 
@@ -5981,9 +6489,9 @@ export class BlocklandWorld {
     for (let i = 0; i < this.builtStructures.length; i++) {
       const b = this.builtStructures[i];
       if (b.kind === 'lantern') {
-        consider(b.x, b.y + 2.25, b.z, 0xffb347, 5.2 + Math.sin(elapsed * 10 + i) * 0.45, 20);
+        consider(b.x, b.y + 2.25, b.z, 0xffad42, 6.2 + Math.sin(elapsed * 10 + i) * 0.55, 22);
       } else if (b.kind === 'campfire' || b.kind === 'fireplace') {
-        consider(b.x, b.y + 0.9, b.z, 0xff8a2b, 5.8 + Math.sin(elapsed * 13 + i) * 0.85, 22);
+        consider(b.x, b.y + 0.9, b.z, 0xff8224, 6.8 + Math.sin(elapsed * 13 + i) * 0.95, 24);
       }
     }
 
@@ -6094,7 +6602,7 @@ export class BlocklandWorld {
         this.blocking = false;
       }
     } else if (sprinting && this.gameMode !== 'creative') {
-      this.stamina = Math.max(0, this.stamina - 24 * dt);
+      this.stamina = Math.max(0, this.stamina - (this.horseMounted ? 10 : 24) * dt);
     } else {
       this.stamina = Math.min(this.maxStamina, this.stamina + 18 * dt);
     }
@@ -6107,7 +6615,9 @@ export class BlocklandWorld {
       (this.playerSlowTimer > 0 ? 0.58 : 1.0) *
       (isGuarding ? 0.62 : 1.0);
     const analogScale = Math.min(1, inputLen);
-    const baseSpeed = (this.inWater ? 5.2 : sprinting ? 11.4 : 7.6) * speedMult * analogScale;
+    const mountedSpeed = this.inWater ? 7.2 : sprinting ? 18.8 : 12.6;
+    const footSpeed = this.inWater ? 5.2 : sprinting ? 11.4 : 7.6;
+    const baseSpeed = (this.horseMounted ? mountedSpeed : footSpeed) * speedMult * analogScale;
     if (moving) {
       const nf = fwd / inputLen;
       const ns = strafe / inputLen;
@@ -6121,7 +6631,7 @@ export class BlocklandWorld {
         let diff = targetYaw - this.playerYaw;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
-        this.playerYaw += diff * Math.min(1, dt * 14);
+        this.playerYaw += diff * Math.min(1, dt * (this.horseMounted ? 10 : 14));
       } else if (isGuarding) {
         // Keep shield oriented forward along camera view when guarding
         const guardYaw = this.camYaw + Math.PI;
@@ -6141,7 +6651,7 @@ export class BlocklandWorld {
 
     const nextX = this.px + this.pvx * dt;
     const nextZ = this.pz + this.pvz * dt;
-    const [cx, cz] = this.resolveCollisions(nextX, nextZ, 0.56, true, this.py);
+    const [cx, cz] = this.resolveCollisions(nextX, nextZ, this.horseMounted ? 0.88 : 0.56, true, this.py);
     this.px = cx;
     this.pz = cz;
 
@@ -6157,12 +6667,28 @@ export class BlocklandWorld {
     this.insideCabin = insideSite !== null || insideSelfHouse;
     this.insideCaveSite = insideCaveSite;
     this.insideCave = insideCaveSite !== null;
+    if (this.horseMounted && (this.insideCabin || this.insideCave)) {
+      this.horseMounted = false;
+      this.horseX = this.px - Math.sin(this.playerYaw) * 2.4;
+      this.horseZ = this.pz - Math.cos(this.playerYaw) * 2.4;
+      this.horseY = this.walkableHeightWithBuilds(this.horseX, this.horseZ, this.py);
+      this.horseYaw = this.playerYaw;
+      this.playerRig.bodyTilt.position.set(0, 0, 0);
+      this.playerRig.leftLeg.rotation.set(0, 0, 0);
+      this.playerRig.rightLeg.rotation.set(0, 0, 0);
+      this.pushFeed('У приміщенні ви автоматично спішились');
+    }
     if (insideCaveSite && !this.visitedCaves.has(insideCaveSite.id)) {
       this.visitedCaves.add(insideCaveSite.id);
       this.advanceQuest('explore_caves', 1);
     }
-    for (const c of this.cabins) {
-      c.roofGroup.visible = insideSite?.id !== c.site.id;
+    const insideId = insideSite?.id ?? null;
+    if (insideId !== this.lastInsideCabinId) {
+      this.lastInsideCabinId = insideId;
+      for (let ci = 0; ci < this.cabins.length; ci++) {
+        const c = this.cabins[ci];
+        c.roofGroup.visible = insideId !== c.site.id;
+      }
     }
 
     // Update self-built doors, roofs, fireplaces & lanterns
@@ -6247,6 +6773,10 @@ export class BlocklandWorld {
       this.camLandingDip = 0.24;
       this.stepShake = Math.max(this.stepShake, 0.16);
       soundEngine.playLand();
+      if (this.env.isPuddleAt(this.px, this.pz)) {
+        this.env.spawnWaterTrace(this.px, surfaceY, this.pz, 1.55);
+        this.spawnBurst(this.px, surfaceY + 0.08, this.pz, 0xd8eeff, 5);
+      }
     }
 
     // Record player-trampled 2m x 2m cells; render trail ONLY after >10 walks (11+)
@@ -6288,23 +6818,48 @@ export class BlocklandWorld {
     this.stepShake = Math.max(0, this.stepShake - dt * 0.55);
     if (speedHoriz > 0.4) {
       this.walkPhase += dt * (sprinting ? 14 : 10);
+      if (this.horseMounted) {
+        this.horsePhase += dt * (sprinting ? 15.5 : 10.5);
+      }
       if (this.grounded && !this.inWater && speedHoriz > 0.85) {
-        const halfCycle = Math.floor(this.walkPhase / Math.PI);
+        const halfCycle = Math.floor((this.horseMounted ? this.horsePhase : this.walkPhase) / Math.PI);
         if (halfCycle !== this.lastStepHalfCycle) {
           this.lastStepHalfCycle = halfCycle;
-          this.stepShake = Math.max(this.stepShake, sprinting ? 0.095 : 0.052);
-          if (elapsed - this.lastFootstepTick > 0.14) {
+          this.stepShake = Math.max(this.stepShake, this.horseMounted ? (sprinting ? 0.13 : 0.075) : (sprinting ? 0.095 : 0.052));
+          if (this.env.isPuddleAt(this.px, this.pz)) {
+            this.env.spawnWaterTrace(this.px, surfaceY, this.pz, this.horseMounted ? 1.55 : sprinting ? 1.25 : 0.92);
+          }
+          if (elapsed - this.lastFootstepTick > (this.horseMounted ? 0.11 : 0.14)) {
             this.lastFootstepTick = elapsed;
-            soundEngine.playFootstep(sprinting);
+            soundEngine.playFootstep(sprinting || this.horseMounted);
           }
         }
       }
     }
+    if (this.horseMounted && this.grounded && !this.inWater && speedHoriz > 6.5) {
+      this.horseDustTimer -= dt;
+      if (this.horseDustTimer <= 0) {
+        this.horseDustTimer = sprinting ? 0.09 : 0.17;
+        const backX = -Math.sin(this.playerYaw) * 0.72;
+        const backZ = -Math.cos(this.playerYaw) * 0.72;
+        this.spawnBurst(this.px + backX, surfaceY + 0.12, this.pz + backZ, 0x78716c, 2);
+      }
+    }
     const targetBobAmt =
-      this.grounded && speedHoriz > 0.5 ? (sprinting ? 1.18 : 0.72) : this.inWater && speedHoriz > 0.4 ? 0.55 : 0;
+      this.grounded && speedHoriz > 0.5
+        ? this.horseMounted
+          ? sprinting
+            ? 0.95
+            : 0.62
+          : sprinting
+            ? 1.18
+            : 0.72
+        : this.inWater && speedHoriz > 0.4
+          ? 0.55
+          : 0;
     this.camBobAmt = THREE.MathUtils.damp(this.camBobAmt, targetBobAmt, 9, dt);
     if (speedHoriz > 0.4) {
-      this.camBobPhase += dt * (sprinting ? 10.5 : 7.8);
+      this.camBobPhase += dt * (this.horseMounted ? (sprinting ? 13 : 9.2) : sprinting ? 10.5 : 7.8);
     }
     this.camLandingDip = THREE.MathUtils.damp(this.camLandingDip, 0, 11, dt);
 
@@ -6312,106 +6867,233 @@ export class BlocklandWorld {
     rig.root.position.set(this.px, this.py, this.pz);
     rig.root.rotation.y = this.playerYaw;
     rig.bodyTilt.rotation.z = THREE.MathUtils.damp(rig.bodyTilt.rotation.z, 0, 12, dt);
-    const rebirthBounce = this.respawnAnimTimer > 0 ? Math.sin((this.respawnAnimTimer / 1.45) * Math.PI) * 0.28 : 0;
-    rig.bodyTilt.position.y = THREE.MathUtils.damp(rig.bodyTilt.position.y, rebirthBounce, 12, dt);
-    rig.contactShadow.visible = !this.inWater && this.py - surfaceY < 2.5;
-    rig.contactShadow.position.y = Math.max(0.03, surfaceY - this.py + 0.03);
 
-    if (this.inWater) {
-      rig.bodyTilt.rotation.x = THREE.MathUtils.damp(rig.bodyTilt.rotation.x, 0.55, 8, dt);
-      rig.torso.rotation.y = THREE.MathUtils.damp(rig.torso.rotation.y, 0, 10, dt);
-      rig.torso.scale.y = THREE.MathUtils.damp(rig.torso.scale.y, 1, 10, dt);
-      rig.head.rotation.y = THREE.MathUtils.damp(rig.head.rotation.y, Math.sin(elapsed * 2.1) * 0.08, 8, dt);
-      rig.head.rotation.x = THREE.MathUtils.damp(rig.head.rotation.x, -0.14, 8, dt);
-      const paddle = Math.sin(elapsed * 6.5);
-      rig.leftArm.rotation.x = -1.2 + paddle * 0.7;
-      rig.leftArm.rotation.y = 0;
-      rig.leftArm.rotation.z = 0;
-      rig.leftLeg.rotation.x = paddle * 0.55;
-      rig.rightLeg.rotation.x = -paddle * 0.55;
-    } else {
-      const lean = !this.grounded
-        ? THREE.MathUtils.clamp(-this.pvy * 0.02, -0.18, 0.2)
+    const activeWepDef = WEAPONS.find((item) => item.id === this.activeWeapon);
+    const isRangedWep = activeWepDef?.kind === 'ranged';
+
+    if (this.horseMounted) {
+      this.horseX = this.px;
+      this.horseY = this.py;
+      this.horseZ = this.pz;
+      this.horseYaw = this.playerYaw;
+      this.horseRig.root.visible = true;
+      this.horseRig.root.position.set(this.horseX, this.horseY, this.horseZ);
+      this.horseRig.root.rotation.y = this.horseYaw;
+      animateHorseRig(
+        this.horseRig,
+        dt,
+        elapsed,
+        this.horsePhase,
+        speedHoriz,
+        this.pvy,
+        this.grounded,
+        this.inWater,
+      );
+      this.horseRig.contactShadow.visible = !this.inWater && this.py - surfaceY < 2.5;
+      this.horseRig.contactShadow.position.y = Math.max(0.03, surfaceY - this.py + 0.03);
+
+      const saddleBounce = this.horseRig.bodyTilt.position.y - 1.18;
+      rig.bodyTilt.position.y = THREE.MathUtils.damp(rig.bodyTilt.position.y, 0.72 + saddleBounce, 18, dt);
+      rig.bodyTilt.position.z = THREE.MathUtils.damp(rig.bodyTilt.position.z, -0.02, 14, dt);
+      const mountLean = !this.grounded
+        ? THREE.MathUtils.clamp(-this.pvy * 0.022, -0.2, 0.22)
         : sprinting
-          ? 0.16
-          : isGuarding
-            ? 0.06
-            : 0;
-      rig.bodyTilt.rotation.x = THREE.MathUtils.damp(rig.bodyTilt.rotation.x, lean, 10, dt);
-
-      // Torso breath & sprinting torso twist
-      const targetTorsoScaleY = speedHoriz < 0.4 && this.grounded ? 1 + Math.sin(elapsed * 2.6) * 0.022 : 1;
-      rig.torso.scale.y = THREE.MathUtils.damp(rig.torso.scale.y, targetTorsoScaleY, 10, dt);
-      const targetTorsoTwist =
-        speedHoriz > 0.4 && this.grounded ? Math.sin(this.walkPhase) * (sprinting ? 0.14 : 0.07) : 0;
-      rig.torso.rotation.y = THREE.MathUtils.damp(rig.torso.rotation.y, targetTorsoTwist, 12, dt);
-
-      // Expressive head look around when idle vs focused forward when moving
-      const targetHeadYaw = speedHoriz < 0.4 && this.grounded ? Math.sin(elapsed * 1.15) * 0.12 : 0;
-      const targetHeadPitch =
-        !this.grounded
-          ? THREE.MathUtils.clamp(-this.pvy * 0.025, -0.16, 0.18)
-          : speedHoriz < 0.4
-            ? Math.sin(elapsed * 1.8) * 0.04
-            : 0;
-      rig.head.rotation.y = THREE.MathUtils.damp(rig.head.rotation.y, targetHeadYaw, 8, dt);
-      rig.head.rotation.x = THREE.MathUtils.damp(rig.head.rotation.x, targetHeadPitch, 8, dt);
-
-      const swing = speedHoriz > 0.4 && this.grounded ? Math.sin(this.walkPhase) * 0.78 : 0;
-      const jumpLeg = !this.grounded ? THREE.MathUtils.clamp(this.pvy * 0.055, -0.52, 0.52) : 0;
-      rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, this.grounded ? swing : jumpLeg, 16, dt);
-      rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, this.grounded ? -swing : -jumpLeg * 0.8, 16, dt);
+          ? 0.24
+          : speedHoriz > 0.8
+            ? 0.12
+            : 0.03;
+      rig.bodyTilt.rotation.x = THREE.MathUtils.damp(rig.bodyTilt.rotation.x, mountLean, 12, dt);
+      rig.torso.scale.y = THREE.MathUtils.damp(rig.torso.scale.y, 1, 10, dt);
+      rig.torso.rotation.y = THREE.MathUtils.damp(rig.torso.rotation.y, 0, 12, dt);
+      rig.head.rotation.y = THREE.MathUtils.damp(
+        rig.head.rotation.y,
+        speedHoriz < 0.4 ? Math.sin(elapsed * 1.15) * 0.1 : 0,
+        8,
+        dt,
+      );
+      rig.head.rotation.x = THREE.MathUtils.damp(rig.head.rotation.x, -mountLean * 0.4, 8, dt);
+      const strideSway = sprinting ? Math.sin(this.horsePhase) * 0.08 : 0;
+      rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, -0.78 + strideSway, 14, dt);
+      rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, -0.78 + strideSway, 14, dt);
+      rig.leftLeg.rotation.z = THREE.MathUtils.damp(rig.leftLeg.rotation.z, -0.36, 14, dt);
+      rig.rightLeg.rotation.z = THREE.MathUtils.damp(rig.rightLeg.rotation.z, 0.36, 14, dt);
+      rig.contactShadow.visible = false;
 
       if (isGuarding) {
         rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, -1.25, 18, dt);
         rig.leftArm.rotation.y = THREE.MathUtils.damp(rig.leftArm.rotation.y, 0.75, 18, dt);
         rig.leftArm.rotation.z = THREE.MathUtils.damp(rig.leftArm.rotation.z, -0.58, 18, dt);
-      } else if (!this.grounded) {
-        rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, -0.55 - jumpLeg * 0.4, 14, dt);
-        rig.leftArm.rotation.y = THREE.MathUtils.damp(rig.leftArm.rotation.y, 0, 14, dt);
-        rig.leftArm.rotation.z = THREE.MathUtils.damp(rig.leftArm.rotation.z, 0.28, 14, dt);
       } else {
-        const idleLeftArm = speedHoriz > 0.4 ? -swing * 0.85 : Math.sin(elapsed * 2.2) * 0.05;
-        rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, idleLeftArm, 16, dt);
-        rig.leftArm.rotation.y = THREE.MathUtils.damp(rig.leftArm.rotation.y, 0, 14, dt);
-        rig.leftArm.rotation.z = THREE.MathUtils.damp(rig.leftArm.rotation.z, 0.04 + Math.sin(elapsed * 2.2) * 0.02, 14, dt);
+        rig.leftArm.rotation.x = THREE.MathUtils.damp(
+          rig.leftArm.rotation.x,
+          -0.82 + Math.sin(this.horsePhase) * (speedHoriz > 1 ? 0.08 : 0.02),
+          14,
+          dt,
+        );
+        rig.leftArm.rotation.y = THREE.MathUtils.damp(rig.leftArm.rotation.y, 0.28, 14, dt);
+        rig.leftArm.rotation.z = THREE.MathUtils.damp(rig.leftArm.rotation.z, -0.18, 14, dt);
+      }
+
+      if (this.attackAnim > 0) {
+        if (!isRangedWep) {
+          const s = Math.sin((1 - this.attackAnim) * Math.PI);
+          rig.rightArm.rotation.x = -1.9 + s * 2.5;
+          rig.rightArm.rotation.z =
+            this.activeWeapon === 'hammer' ||
+            this.activeWeapon === 'frost_hammer' ||
+            this.activeWeapon === 'thunder_maul' ||
+            this.activeWeapon === 'builder'
+              ? 0
+              : -0.45 * (1 - s);
+        } else {
+          rig.rightArm.rotation.x = -1.45 - this.attackAnim * 0.28;
+          rig.rightArm.rotation.z = 0;
+        }
+      } else {
+        const idleMountedRight = isRangedWep
+          ? -1.25 + Math.sin(elapsed * 2.5) * 0.04
+          : -0.48 + Math.sin(this.horsePhase) * (speedHoriz > 1 ? 0.08 : 0.02);
+        rig.rightArm.rotation.x = THREE.MathUtils.damp(rig.rightArm.rotation.x, idleMountedRight, 14, dt);
+        rig.rightArm.rotation.z = THREE.MathUtils.damp(rig.rightArm.rotation.z, -0.06, 14, dt);
+      }
+    } else {
+      const horseDistSq = (this.px - this.horseX) ** 2 + (this.pz - this.horseZ) ** 2;
+      this.horseRig.root.visible = horseDistSq < 150 * 150;
+      if (this.horseRig.root.visible && horseDistSq < 120 * 120) {
+        this.horseY = this.walkableHeightWithBuilds(this.horseX, this.horseZ, this.horseY);
+        this.horseRig.root.position.set(this.horseX, this.horseY, this.horseZ);
+        this.horseRig.root.rotation.y = this.horseYaw;
+        animateHorseRig(this.horseRig, dt, elapsed, elapsed * 1.4, 0, 0, true, false);
+        this.horseRig.contactShadow.visible = true;
+        this.horseRig.contactShadow.position.y = 0.03;
+      }
+
+      const rebirthBounce = this.respawnAnimTimer > 0 ? Math.sin((this.respawnAnimTimer / 1.45) * Math.PI) * 0.28 : 0;
+      rig.bodyTilt.position.y = THREE.MathUtils.damp(rig.bodyTilt.position.y, rebirthBounce, 12, dt);
+      rig.bodyTilt.position.z = THREE.MathUtils.damp(rig.bodyTilt.position.z, 0, 14, dt);
+      rig.leftLeg.rotation.z = THREE.MathUtils.damp(rig.leftLeg.rotation.z, 0, 14, dt);
+      rig.rightLeg.rotation.z = THREE.MathUtils.damp(rig.rightLeg.rotation.z, 0, 14, dt);
+      rig.contactShadow.visible = !this.inWater && this.py - surfaceY < 2.5;
+      rig.contactShadow.position.y = Math.max(0.03, surfaceY - this.py + 0.03);
+
+      if (this.inWater) {
+        rig.bodyTilt.rotation.x = THREE.MathUtils.damp(rig.bodyTilt.rotation.x, 0.55, 8, dt);
+        rig.torso.rotation.y = THREE.MathUtils.damp(rig.torso.rotation.y, 0, 10, dt);
+        rig.torso.scale.y = THREE.MathUtils.damp(rig.torso.scale.y, 1, 10, dt);
+        rig.head.rotation.y = THREE.MathUtils.damp(rig.head.rotation.y, Math.sin(elapsed * 2.1) * 0.08, 8, dt);
+        rig.head.rotation.x = THREE.MathUtils.damp(rig.head.rotation.x, -0.14, 8, dt);
+        const paddle = Math.sin(elapsed * 6.5);
+        rig.leftArm.rotation.x = -1.2 + paddle * 0.7;
+        rig.leftArm.rotation.y = 0;
+        rig.leftArm.rotation.z = 0;
+        rig.leftLeg.rotation.x = paddle * 0.55;
+        rig.rightLeg.rotation.x = -paddle * 0.55;
+      } else {
+        const lean = !this.grounded
+          ? THREE.MathUtils.clamp(-this.pvy * 0.02, -0.18, 0.2)
+          : sprinting
+            ? 0.16
+            : isGuarding
+              ? 0.06
+              : 0;
+        rig.bodyTilt.rotation.x = THREE.MathUtils.damp(rig.bodyTilt.rotation.x, lean, 10, dt);
+
+        // Torso breath & sprinting torso twist
+        const targetTorsoScaleY = speedHoriz < 0.4 && this.grounded ? 1 + Math.sin(elapsed * 2.6) * 0.022 : 1;
+        rig.torso.scale.y = THREE.MathUtils.damp(rig.torso.scale.y, targetTorsoScaleY, 10, dt);
+        const targetTorsoTwist =
+          speedHoriz > 0.4 && this.grounded ? Math.sin(this.walkPhase) * (sprinting ? 0.14 : 0.07) : 0;
+        rig.torso.rotation.y = THREE.MathUtils.damp(rig.torso.rotation.y, targetTorsoTwist, 12, dt);
+
+        // Expressive head look around when idle vs focused forward when moving
+        const targetHeadYaw = speedHoriz < 0.4 && this.grounded ? Math.sin(elapsed * 1.15) * 0.12 : 0;
+        const targetHeadPitch =
+          !this.grounded
+            ? THREE.MathUtils.clamp(-this.pvy * 0.025, -0.16, 0.18)
+            : speedHoriz < 0.4
+              ? Math.sin(elapsed * 1.8) * 0.04
+              : 0;
+        rig.head.rotation.y = THREE.MathUtils.damp(rig.head.rotation.y, targetHeadYaw, 8, dt);
+        rig.head.rotation.x = THREE.MathUtils.damp(rig.head.rotation.x, targetHeadPitch, 8, dt);
+
+        const swing = speedHoriz > 0.4 && this.grounded ? Math.sin(this.walkPhase) * 0.78 : 0;
+        const jumpLeg = !this.grounded ? THREE.MathUtils.clamp(this.pvy * 0.055, -0.52, 0.52) : 0;
+        rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, this.grounded ? swing : jumpLeg, 16, dt);
+        rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, this.grounded ? -swing : -jumpLeg * 0.8, 16, dt);
+
+        if (isGuarding) {
+          rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, -1.25, 18, dt);
+          rig.leftArm.rotation.y = THREE.MathUtils.damp(rig.leftArm.rotation.y, 0.75, 18, dt);
+          rig.leftArm.rotation.z = THREE.MathUtils.damp(rig.leftArm.rotation.z, -0.58, 18, dt);
+        } else if (!this.grounded) {
+          rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, -0.55 - jumpLeg * 0.4, 14, dt);
+          rig.leftArm.rotation.y = THREE.MathUtils.damp(rig.leftArm.rotation.y, 0, 14, dt);
+          rig.leftArm.rotation.z = THREE.MathUtils.damp(rig.leftArm.rotation.z, 0.28, 14, dt);
+        } else {
+          const idleLeftArm = speedHoriz > 0.4 ? -swing * 0.85 : Math.sin(elapsed * 2.2) * 0.05;
+          rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, idleLeftArm, 16, dt);
+          rig.leftArm.rotation.y = THREE.MathUtils.damp(rig.leftArm.rotation.y, 0, 14, dt);
+          rig.leftArm.rotation.z = THREE.MathUtils.damp(rig.leftArm.rotation.z, 0.04 + Math.sin(elapsed * 2.2) * 0.02, 14, dt);
+        }
+      }
+
+      if (this.attackAnim > 0) {
+        if (!isRangedWep) {
+          const s = Math.sin((1 - this.attackAnim) * Math.PI);
+          rig.rightArm.rotation.x = -1.9 + s * 2.5;
+          rig.rightArm.rotation.z =
+            this.activeWeapon === 'hammer' ||
+            this.activeWeapon === 'frost_hammer' ||
+            this.activeWeapon === 'thunder_maul' ||
+            this.activeWeapon === 'builder'
+              ? 0
+              : -0.45 * (1 - s);
+        } else {
+          rig.rightArm.rotation.x = -1.45 - this.attackAnim * 0.28;
+          rig.rightArm.rotation.z = 0;
+        }
+      } else {
+        const idleArm = isRangedWep
+          ? -1.25 + Math.sin(elapsed * 2.5) * 0.04
+          : this.inWater
+            ? -1.2 - Math.sin(elapsed * 6.5) * 0.7
+            : !this.grounded
+              ? -0.5
+              : speedHoriz > 0.4
+                ? Math.sin(this.walkPhase) * 0.65
+                : Math.sin(elapsed * 2.2 + 1.1) * 0.06;
+        rig.rightArm.rotation.x = THREE.MathUtils.damp(rig.rightArm.rotation.x, idleArm, 15, dt);
+        rig.rightArm.rotation.z = THREE.MathUtils.damp(
+          rig.rightArm.rotation.z,
+          !this.grounded && !this.inWater ? -0.24 : -0.04,
+          15,
+          dt,
+        );
       }
     }
 
-    const activeWepDef = WEAPONS.find((item) => item.id === this.activeWeapon);
-    const isRangedWep = activeWepDef?.kind === 'ranged';
-    if (this.attackAnim > 0) {
-      if (!isRangedWep) {
-        const s = Math.sin((1 - this.attackAnim) * Math.PI);
-        rig.rightArm.rotation.x = -1.9 + s * 2.5;
-        rig.rightArm.rotation.z =
-          this.activeWeapon === 'hammer' ||
-          this.activeWeapon === 'frost_hammer' ||
-          this.activeWeapon === 'thunder_maul' ||
-          this.activeWeapon === 'builder'
-            ? 0
-            : -0.45 * (1 - s);
-      } else {
-        rig.rightArm.rotation.x = -1.45 - this.attackAnim * 0.28;
-        rig.rightArm.rotation.z = 0;
-      }
-    } else {
-      const idleArm = isRangedWep
-        ? -1.25 + Math.sin(elapsed * 2.5) * 0.04
-        : this.inWater
-          ? -1.2 - Math.sin(elapsed * 6.5) * 0.7
-          : !this.grounded
-            ? -0.5
-            : speedHoriz > 0.4
-              ? Math.sin(this.walkPhase) * 0.65
-              : Math.sin(elapsed * 2.2 + 1.1) * 0.06;
-      rig.rightArm.rotation.x = THREE.MathUtils.damp(rig.rightArm.rotation.x, idleArm, 15, dt);
-      rig.rightArm.rotation.z = THREE.MathUtils.damp(
-        rig.rightArm.rotation.z,
-        !this.grounded && !this.inWater ? -0.24 : -0.04,
-        15,
+    if (rig.cape) {
+      const targetCapeX = this.inWater
+        ? 0.42 + Math.sin(elapsed * 4.5) * 0.08
+        : !this.grounded
+          ? THREE.MathUtils.clamp(0.45 - this.pvy * 0.045, 0.12, 0.88)
+          : speedHoriz > 0.4
+            ? (sprinting ? 0.48 : 0.28) + Math.sin(this.walkPhase * 2) * 0.09
+            : 0.07 + Math.sin(elapsed * 2.6) * 0.045;
+      rig.cape.rotation.x = THREE.MathUtils.damp(rig.cape.rotation.x, targetCapeX, 10, dt);
+      rig.cape.rotation.z = THREE.MathUtils.damp(
+        rig.cape.rotation.z,
+        speedHoriz > 0.4 ? Math.sin(this.walkPhase) * 0.07 : Math.sin(elapsed * 1.9) * 0.025,
+        10,
         dt,
       );
+    }
+    if (rig.headbandTail) {
+      const targetTailX =
+        speedHoriz > 0.4
+          ? (sprinting ? 0.62 : 0.36) + Math.sin(elapsed * 11) * 0.16
+          : 0.1 + Math.sin(elapsed * 3.2) * 0.07;
+      rig.headbandTail.rotation.x = THREE.MathUtils.damp(rig.headbandTail.rotation.x, targetTailX, 12, dt);
     }
 
     const aimX = Math.sin(this.playerYaw);
@@ -6419,14 +7101,83 @@ export class BlocklandWorld {
     if (this.activeWeapon === 'axe') {
       this.nearTreeTarget = this.env.findTreeInFront(this.px, this.pz, aimX, aimZ, 4.1);
       this.nearMineTarget = null;
+      this.nearTrailCount = 0;
     } else if (this.activeWeapon === 'pickaxe') {
       this.nearTreeTarget = null;
       this.nearMineTarget = this.findMineableRockInFront(this.px, this.pz, aimX, aimZ, 4.1);
+      this.nearTrailCount = 0;
+    } else if (this.activeWeapon === 'rake') {
+      this.nearTreeTarget = null;
+      this.nearMineTarget = null;
+      this.nearTrailCount = this.countTrampledTrailsNear(this.px + aimX * 1.45, this.pz + aimZ * 1.45, 2.75);
     } else {
       this.nearTreeTarget = null;
       this.nearMineTarget = null;
+      this.nearTrailCount = 0;
     }
     this.updateBuildPreview();
+  }
+
+  private countTrampledTrailsNear(targetX: number, targetZ: number, radius: number): number {
+    if (this.trampledTrailPoints.length === 0) return 0;
+    const rSq = radius * radius;
+    const pSq = 2.35 * 2.35;
+    let count = 0;
+    for (let i = 0; i < this.trampledTrailPoints.length; i++) {
+      const pt = this.trampledTrailPoints[i];
+      const dx = pt.x - targetX;
+      const dz = pt.z - targetZ;
+      const pdx = pt.x - this.px;
+      const pdz = pt.z - this.pz;
+      if (dx * dx + dz * dz <= rSq || pdx * pdx + pdz * pdz <= pSq) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private clearTrampledTrailsNear(targetX: number, targetZ: number, radius: number): number {
+    if (this.trampledTrailPoints.length === 0) return 0;
+    const rSq = radius * radius;
+    const pSq = 2.35 * 2.35;
+    const remaining: TrailCellPoint[] = [];
+    let cleared = 0;
+    for (let i = 0; i < this.trampledTrailPoints.length; i++) {
+      const pt = this.trampledTrailPoints[i];
+      const dx = pt.x - targetX;
+      const dz = pt.z - targetZ;
+      const pdx = pt.x - this.px;
+      const pdz = pt.z - this.pz;
+      if (dx * dx + dz * dz <= rSq || pdx * pdx + pdz * pdz <= pSq) {
+        cleared++;
+        this.trailVisits.delete(`${pt.x},${pt.z}`);
+      } else {
+        remaining.push(pt);
+      }
+    }
+    const visitRadSq = (radius + 0.75) * (radius + 0.75);
+    for (const key of Array.from(this.trailVisits.keys())) {
+      const comma = key.indexOf(',');
+      const kx = Number(key.slice(0, comma));
+      const kz = Number(key.slice(comma + 1));
+      if (!Number.isFinite(kx) || !Number.isFinite(kz)) continue;
+      const dx = kx - targetX;
+      const dz = kz - targetZ;
+      const pdx = kx - this.px;
+      const pdz = kz - this.pz;
+      if (dx * dx + dz * dz <= visitRadSq || pdx * pdx + pdz * pdz <= pSq) {
+        this.trailVisits.delete(key);
+      }
+    }
+    if (cleared > 0) {
+      this.trampledTrailPoints = remaining;
+      const qx = Math.round(this.px / 2) * 2;
+      const qz = Math.round(this.pz / 2) * 2;
+      this.lastTrailCellKey = `${qx},${qz}`;
+      this.trailVisits.set(this.lastTrailCellKey, 0);
+      this.env.updateTrailOverlay(this.trampledTrailPoints);
+    }
+    return cleared;
   }
 
   private updateMobs(dt: number, elapsed: number) {
@@ -6456,11 +7207,20 @@ export class BlocklandWorld {
       const dx = this.px - m.x;
       const dz = this.pz - m.z;
       const dSq = dx * dx + dz * dz;
-      const visible = dSq < 185 * 185;
+      const visible = dSq < (this.isMobile ? 105 * 105 : 135 * 135);
+      if (m.caveId && !this.insideCave && dSq > 45 * 45) {
+        m.visual.root.visible = false;
+        continue;
+      }
       m.visual.root.visible = visible;
 
+      const isBossKind = m.kind === 'boss' || m.kind === 'final_boss' || m.kind === 'secret_boss';
+      if (!visible && !isBossKind) {
+        continue;
+      }
+
       m.aiAccumDt = (m.aiAccumDt ?? 0) + dt;
-      if (dSq > 65 * 65 && ((m.id + this.aiTick) & 3) !== 0) {
+      if (dSq > 56 * 56 && ((m.id + this.aiTick) & 3) !== 0) {
         continue;
       }
       const stepDt = m.aiAccumDt;
@@ -6802,9 +7562,10 @@ export class BlocklandWorld {
 
       if (!visible) continue;
 
-      if (m.visual.hpBarBg.visible && dSq < 85 * 85) {
+      if (m.visual.hpBarBg.visible && dSq < 48 * 48) {
         m.visual.hpBarBg.lookAt(this.camera.position);
       }
+      if (dSq > 54 * 54) continue;
 
       const spd = Math.hypot(m.vx, m.vz);
       m.walkPhase += stepDt * (spd * 2.2 + 2.0);
@@ -6946,13 +7707,20 @@ export class BlocklandWorld {
       }
     }
 
+    const cullSq = this.isMobile ? 95 * 95 : 120 * 120;
     for (let i = 0; i < this.peacefulMobs.length; i++) {
       const pm = this.peacefulMobs[i];
       const dx = pm.x - this.px;
       const dz = pm.z - this.pz;
       const dSq = dx * dx + dz * dz;
-      const visible = dSq < 185 * 185;
+      const visible = dSq < cullSq;
       pm.visual.root.visible = visible;
+
+      if (!visible) {
+        pm.hitFlash = 0;
+        pm.flashActive = false;
+        continue;
+      }
 
       pm.hitFlash = Math.max(0, pm.hitFlash - dt);
       if ((pm.hitFlash > 0 || pm.flashActive) && pm.visual.hitFlashMeshes && pm.visual.hitFlashMeshes.length > 0) {
@@ -6987,7 +7755,7 @@ export class BlocklandWorld {
           }
         }
       }
-      if (visible && pm.visual.hpBarBg && pm.visual.hpBarBg.visible && dSq < 85 * 85) {
+      if (pm.visual.hpBarBg && pm.visual.hpBarBg.visible && dSq < 42 * 42) {
         pm.visual.hpBarBg.lookAt(this.camera.position);
       }
 
@@ -7002,7 +7770,10 @@ export class BlocklandWorld {
         pm.kind === 'alchemist' ||
         pm.kind === 'guard'
       ) {
-        if (!visible) continue;
+        // Distant town NPCs (>36m) stand still without per-frame terrain queries or bone updates
+        if (dSq > 36 * 36) continue;
+        if (dSq > 16 * 16 && ((pm.id + this.aiTick) & 1) !== 0) continue;
+
         if (dSq < 7.5 * 7.5) {
           const targetYaw = Math.atan2(this.px - pm.x, this.pz - pm.z);
           let diff = targetYaw - pm.yaw;
@@ -7012,8 +7783,6 @@ export class BlocklandWorld {
         } else if (pm.kind === 'villager' || pm.kind === 'explorer' || pm.kind === 'mayor' || pm.kind === 'guard') {
           pm.yaw = 0.4 + Math.sin(elapsed * 0.4) * 0.2;
         }
-        pm.y = walkableHeightAt(pm.x, pm.z, pm.y);
-        pm.visual.root.position.set(pm.x, pm.y, pm.z);
         pm.visual.root.rotation.y = pm.yaw;
         pm.visual.body.scale.y = 1 + Math.sin(elapsed * 2.2 + pm.id) * 0.018;
         if (pm.visual.head) {
@@ -7031,7 +7800,7 @@ export class BlocklandWorld {
       }
 
       pm.aiAccumDt = (pm.aiAccumDt ?? 0) + dt;
-      if (dSq > 65 * 65 && ((pm.id + this.aiTick) & 3) !== 0) {
+      if (dSq > 48 * 48 && ((pm.id + this.aiTick) & 3) !== 0) {
         continue;
       }
       const stepDt = pm.aiAccumDt;
@@ -7089,7 +7858,7 @@ export class BlocklandWorld {
       pm.visual.root.position.set(pm.x, pm.y, pm.z);
       pm.visual.root.rotation.y = pm.yaw;
 
-      if (!visible) continue;
+      if (dSq > 46 * 46) continue;
 
       const spd = Math.hypot(pm.vx, pm.vz);
       pm.walkPhase += stepDt * (spd * 2.6 + 1.2);
@@ -7409,7 +8178,7 @@ export class BlocklandWorld {
     if (this.cameraViewMode === 'first' && this.phase === 'playing') {
       this.playerRig.root.visible = false;
       const eyeX = this.px + rightX * totalBobSide * 0.35 + shakeX * 0.3;
-      const eyeY = this.py + 1.68 + totalBobY * 0.6 + shakeY * 0.3;
+      const eyeY = this.py + (this.horseMounted ? 2.4 : 1.68) + totalBobY * 0.6 + shakeY * 0.3;
       const eyeZ = this.pz + rightZ * totalBobSide * 0.35 + shakeZ * 0.3;
       this.camera.position.set(eyeX, eyeY, eyeZ);
 
@@ -7431,11 +8200,11 @@ export class BlocklandWorld {
 
     this.playerRig.root.visible = true;
     const baseModeDist =
-      this.cameraViewMode === 'close'
+      (this.cameraViewMode === 'close'
         ? 3.7
         : this.cameraViewMode === 'far'
           ? Math.max(this.targetCamDist, 12.2)
-          : this.targetCamDist;
+          : this.targetCamDist) + (this.horseMounted ? 1.25 : 0);
     const goalDist = this.insideCabin
       ? Math.min(baseModeDist, 4.4)
       : this.insideCave
@@ -7451,12 +8220,12 @@ export class BlocklandWorld {
     const horizDist = Math.cos(effectivePitch) * this.camDist;
     const vertOffset =
       Math.sin(effectivePitch) * this.camDist +
-      (this.insideCabin ? 2.45 : this.insideCave ? 1.45 : 1.85);
+      (this.insideCabin ? 2.45 : this.insideCave ? 1.45 : this.horseMounted ? 2.3 : 1.85);
 
     let targetX = this.px + Math.sin(this.camYaw) * horizDist + rightX * totalBobSide + shakeX;
     let targetZ = this.pz + Math.cos(this.camYaw) * horizDist + rightZ * totalBobSide + shakeZ;
     let targetY = this.insideCave
-      ? THREE.MathUtils.clamp(this.py + vertOffset + totalBobY + shakeY, this.py + 0.9, this.py + 3.4)
+      ? THREE.MathUtils.clamp(this.py + vertOffset + totalBobY + shakeY, this.py + 0.9, this.py + 5.2)
       : Math.max(groundHeightAt(targetX, targetZ) + 0.75, this.py + vertOffset + totalBobY + shakeY);
 
     if (this.insideCave && this.insideCaveSite) {
@@ -7481,7 +8250,7 @@ export class BlocklandWorld {
 
     _lookTarget.set(
       this.px + rightX * totalBobSide * 0.45 + shakeX * 0.35,
-      this.py + 1.68 + totalBobY * 0.55 + shakeY * 0.35,
+      this.py + (this.horseMounted ? 2.25 : 1.68) + totalBobY * 0.55 + shakeY * 0.35,
       this.pz + rightZ * totalBobSide * 0.45 + shakeZ * 0.35,
     );
     this.camera.lookAt(_lookTarget);
@@ -7710,7 +8479,7 @@ export class BlocklandWorld {
     }
 
     this.minimapHudTick++;
-    if (this.cachedMinimapEntities.length === 0 || (this.minimapHudTick & 1) === 0) {
+    if (this.cachedMinimapEntities.length === 0 || (this.minimapHudTick % 3) === 0) {
       const nextList: MinimapEntity[] = [...this.staticMinimapEntities];
       for (let i = 0; i < this.peacefulMobs.length; i++) {
         const pm = this.peacefulMobs[i];
@@ -7769,6 +8538,8 @@ export class BlocklandWorld {
       this.gameMode !== 'survival' &&
       Boolean(this.toolStandGroup?.visible) &&
       Math.hypot(this.px - this.toolStandPos.x, this.pz - this.toolStandPos.z) < 3.6;
+    const nearHorse =
+      !this.horseMounted && Math.hypot(this.px - this.horseX, this.pz - this.horseZ) < 4.5;
 
     this.onHudUpdate({
       phase: this.phase,
@@ -7802,6 +8573,7 @@ export class BlocklandWorld {
       season: this.season,
       weather: this.weather,
       seasonRemainingSec: Math.max(0, Math.round(this.autoSeasonTimer)),
+      isNight: this.daylightFactor < 0.45,
       zoneName: this.getCachedZoneName(),
       biomeId: biomeAt(this.px, this.pz),
       insideCabin: this.insideCabin,
@@ -7819,6 +8591,8 @@ export class BlocklandWorld {
       nearResourceLabel: nearNode ? nearNode.label : null,
       nearVillager: nearVillager || nearExplorer || nearMayor || nearGuard,
       inWater: this.inWater,
+      mounted: this.horseMounted,
+      nearHorse,
       pointerLocked: this.pointerLocked,
       autoFollowCam: this.autoFollowCam,
       dofEnabled: this.dofEnabled,
@@ -7870,6 +8644,7 @@ export class BlocklandWorld {
       nearMineHpRatio: this.nearMineTarget
         ? Math.max(0, Math.min(1, this.nearMineTarget.hp / this.nearMineTarget.maxHp))
         : null,
+      nearTrailCount: this.nearTrailCount,
       canBuildHere: this.previewValid,
       builtCount: this.builtStructures.length,
       onlineConnected: this.onlineConnected,
@@ -7904,6 +8679,7 @@ export class BlocklandWorld {
     document.removeEventListener('pointerlockchange', this.onPointerLockChange);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerUp);
 
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointerdown', this.onPointerDown);
@@ -7912,6 +8688,9 @@ export class BlocklandWorld {
     dom.removeEventListener('contextmenu', this.onContextMenu);
     dom.removeEventListener('webglcontextlost', this.onWebglLost);
 
+    this.sceneRT?.depthTexture?.dispose();
+    this.sceneRT?.dispose();
+    this.sceneRT = null;
     this.composer?.dispose();
     this.env.dispose();
     this.textures.dispose();

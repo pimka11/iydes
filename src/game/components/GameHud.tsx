@@ -56,6 +56,7 @@ import {
   Navigation,
   X,
   Menu,
+  Sprout,
 } from 'lucide-react';
 import {
   BUILD_PIECES,
@@ -95,6 +96,7 @@ interface GameHudProps {
   onCycleCameraView: () => void;
   inventoryTab: ModalTab | null;
   onOpenInventory: (tab: ModalTab, merchant?: MerchantKind) => void;
+  onOpenWorldMap?: () => void;
   onHelpOpenChange?: (open: boolean) => void;
   onInstallModalChange?: (open: boolean) => void;
   onUseConsumable: (id: ConsumableId) => void;
@@ -102,6 +104,7 @@ interface GameHudProps {
   onSetBlocking: (active: boolean) => void;
   onCycleSeason: () => void;
   onCycleWeather: () => void;
+  onToggleDayNight?: () => void;
   onStart: () => void;
   onRespawn: () => void;
   onSelectWeapon: (id: WeaponId) => void;
@@ -114,6 +117,7 @@ interface GameHudProps {
   onTeleportCabin: () => void;
   onTeleportRiver: () => void;
   onInteract: () => void;
+  onToggleMount?: () => void;
   onPressSpawnThrone?: () => void;
   onAttack: () => void;
   onJump: () => void;
@@ -138,6 +142,7 @@ interface GameHudProps {
 function getWeaponIcon(id: WeaponId): React.ReactNode {
   if (id === 'axe') return <Axe className="w-4 h-4" />;
   if (id === 'pickaxe') return <Pickaxe className="w-4 h-4" />;
+  if (id === 'rake') return <Sprout className="w-4 h-4" />;
   if (id === 'builder') return <Wrench className="w-4 h-4" />;
   const def = WEAPONS.find((w) => w.id === id);
   if (def?.category === 'heavy') return <Hammer className="w-4 h-4" />;
@@ -159,6 +164,7 @@ const CORE_WEAPON_IDS: WeaponId[] = [
   'bow',
   'axe',
   'pickaxe',
+  'rake',
   'builder',
 ];
 
@@ -187,6 +193,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onCycleCameraView,
   inventoryTab,
   onOpenInventory,
+  onOpenWorldMap,
   onHelpOpenChange,
   onInstallModalChange,
   onUseConsumable,
@@ -194,6 +201,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSetBlocking,
   onCycleSeason,
   onCycleWeather,
+  onToggleDayNight,
   onStart,
   onRespawn,
   onSelectWeapon,
@@ -206,6 +214,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onTeleportCabin,
   onTeleportRiver,
   onInteract,
+  onToggleMount,
   onPressSpawnThrone,
   onAttack,
   onJump,
@@ -299,10 +308,13 @@ export const GameHud: React.FC<GameHudProps> = ({
     Boolean(hud.nearResourceLabel) ||
     Boolean(hud.nearTreeLabel) ||
     Boolean(hud.nearMineTargetLabel) ||
+    (hud.activeWeapon === 'rake' && (hud.nearTrailCount ?? 0) > 0) ||
     hud.nearCampfire ||
     hud.insideCabin ||
     hud.insideCave ||
-    hud.inWater;
+    hud.inWater ||
+    hud.nearHorse ||
+    hud.mounted;
 
   const cameraLabel = getCameraLabel(language, hud.cameraViewMode, false);
 
@@ -540,6 +552,29 @@ export const GameHud: React.FC<GameHudProps> = ({
               {WeatherIcon}
               <span>{s.weather[hud.weather][hud.season]}</span>
             </button>
+            {onToggleDayNight && (
+              <button
+                type="button"
+                onMouseDown={keepCanvasFocus}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onToggleDayNight();
+                }}
+                title={s.toggleDayNightTitle}
+                className={`hidden sm:flex h-8 items-center gap-1 rounded-xl px-2 text-[11px] font-semibold shadow-sm backdrop-blur-md transition-colors ${
+                  hud.isNight
+                    ? 'border border-indigo-400/50 bg-indigo-950/88 text-indigo-100 hover:bg-indigo-900/90'
+                    : 'border border-amber-400/55 bg-amber-50/92 text-amber-900 hover:bg-amber-100 dark:border-amber-400/45 dark:bg-amber-500/20 dark:text-amber-200 dark:hover:bg-amber-500/30'
+                }`}
+              >
+                {hud.isNight ? (
+                  <Moon className="h-3.5 w-3.5 text-indigo-300" />
+                ) : (
+                  <Sun className="h-3.5 w-3.5 text-amber-500 dark:text-amber-300" />
+                )}
+                <span>{hud.isNight ? s.nightLabel : s.dayLabel}</span>
+              </button>
+            )}
 
             {/* Camera View Mode Button (Key 7) - Hidden on <sm because MobileGamepad has Camera button directly */}
             <button
@@ -721,6 +756,25 @@ export const GameHud: React.FC<GameHudProps> = ({
                 {WeatherIcon}
                 <span>{s.weather[hud.weather][hud.season]}</span>
               </button>
+              {onToggleDayNight && (
+                <button
+                  type="button"
+                  onMouseDown={keepCanvasFocus}
+                  onClick={onToggleDayNight}
+                  className={`flex h-6 items-center gap-1 rounded-lg px-2 text-[9px] font-semibold ${
+                    hud.isNight
+                      ? 'bg-indigo-500/25 text-indigo-900 dark:text-indigo-200'
+                      : 'bg-amber-500/20 text-amber-900 dark:text-amber-200'
+                  }`}
+                >
+                  {hud.isNight ? (
+                    <Moon className="h-3 w-3 text-indigo-400" />
+                  ) : (
+                    <Sun className="h-3 w-3 text-amber-500" />
+                  )}
+                  <span>{hud.isNight ? s.nightLabel : s.dayLabel}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onMouseDown={keepCanvasFocus}
@@ -1063,7 +1117,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 biomeId={hud.biomeId}
                 entities={hud.minimapEntities}
                 trailCells={hud.trailCells}
-                onClickMap={() => onOpenInventory('quests')}
+                onClickMap={() => (onOpenWorldMap ? onOpenWorldMap() : onOpenInventory('quests'))}
               />
             </div>
           )}
@@ -1107,8 +1161,12 @@ export const GameHud: React.FC<GameHudProps> = ({
             <span className="font-mono-nums font-semibold text-emerald-600 dark:text-emerald-300">Tab(G) / T / H([ ]) / ⌫</span>
             <span className="text-slate-500 dark:text-slate-400">Взаємодія / Верстак / Смаження</span>
             <span className="font-mono-nums font-semibold text-slate-900 dark:text-white">E</span>
+            <span className="text-slate-500 dark:text-slate-400">Прикликати / сісти на коня</span>
+            <span className="font-mono-nums font-semibold text-amber-600 dark:text-amber-300">H (або E біля коня)</span>
             <span className="text-slate-500 dark:text-slate-400">Інвентар / Крафт / Купці / Квести</span>
             <span className="font-mono-nums font-semibold text-slate-900 dark:text-white">I / K / M / J</span>
+            <span className="text-slate-500 dark:text-slate-400">Розгорнута карта світу</span>
+            <span className="font-mono-nums font-semibold text-emerald-600 dark:text-emerald-300">` / ~ (або клік по мінікарті)</span>
           </div>
 
           <div className="mt-4 flex flex-wrap gap-1.5 border-t border-slate-200 pt-3 dark:border-white/10">
@@ -1785,6 +1843,22 @@ export const GameHud: React.FC<GameHudProps> = ({
                   )}
                 </button>
               )}
+              {hud.activeWeapon === 'rake' && (hud.nearTrailCount ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onMouseDown={keepCanvasFocus}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onAttack();
+                  }}
+                  className="flex items-center gap-1 rounded-lg sm:rounded-xl border border-lime-500/60 bg-white/92 px-2 py-0.5 sm:px-3 sm:py-1.5 text-[9px] sm:text-[11px] font-semibold text-emerald-800 shadow-md backdrop-blur-md hover:bg-lime-50 dark:border-lime-400/55 dark:bg-slate-950/90 dark:text-lime-300 dark:hover:bg-slate-800"
+                >
+                  <Sprout className="h-3 w-3 sm:h-3.5 sm:w-3.5 text-lime-600 dark:text-lime-400" />
+                  <span>
+                    {s.clearTrailPrompt} ({hud.nearTrailCount}) [F / ЛКМ]
+                  </span>
+                </button>
+              )}
               {hud.workbenchStock > 0 && hud.activeWeapon !== 'builder' && onPlaceWorkbench && (
                 <button
                   type="button"
@@ -1903,6 +1977,23 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <div className="hidden sm:block rounded-xl border border-sky-500/40 bg-white/88 px-2.5 py-1 text-[11px] font-semibold text-sky-800 backdrop-blur-md dark:border-sky-400/35 dark:bg-slate-950/85 dark:text-sky-200">
                   Плавання у річці · Пробіл — виплисти
                 </div>
+              )}
+              {(hud.nearHorse || hud.mounted) && onToggleMount && (
+                <button
+                  type="button"
+                  onMouseDown={keepCanvasFocus}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onToggleMount();
+                  }}
+                  className={`flex items-center gap-1 rounded-lg sm:rounded-xl border px-2 py-0.5 sm:px-3 sm:py-1.5 text-[9px] sm:text-[11px] font-bold shadow-md backdrop-blur-md active:scale-95 ${
+                    hud.mounted
+                      ? 'border-amber-500/70 bg-amber-500/20 text-amber-900 hover:bg-amber-500/30 dark:border-amber-400/65 dark:text-amber-100'
+                      : 'border-amber-500/60 bg-white/92 text-amber-800 hover:bg-slate-100 dark:border-amber-400/60 dark:bg-slate-950/90 dark:text-amber-200 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <span>{hud.mounted ? 'Верхи на коні · Злізти (H)' : 'Сісти на бойового коня (E / H)'}</span>
+                </button>
               )}
             </div>
           )}
@@ -2308,6 +2399,26 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <span>{s.actionShield} (B)</span>
                 </button>
 
+                {/* Mount / Summon Warhorse (H) */}
+                {onToggleMount && (
+                  <button
+                    type="button"
+                    onMouseDown={keepCanvasFocus}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onToggleMount();
+                    }}
+                    title={hud.mounted ? 'Злізти з коня (H)' : 'Прикликати або сісти на коня (H)'}
+                    className={`flex items-center gap-1 rounded-xl border px-2 py-1.5 text-[11px] font-bold whitespace-nowrap shrink-0 transition-colors ${
+                      hud.mounted
+                        ? 'border-amber-400 bg-amber-500 text-slate-950'
+                        : 'border-amber-500/45 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:border-amber-400/45 dark:text-amber-200'
+                    }`}
+                  >
+                    <span>{hud.mounted ? 'Злізти (H)' : 'Кінь (H)'}</span>
+                  </button>
+                )}
+
                 {/* Active Owned Relics (Z, X, C) */}
                 {RELIC_SKILLS.filter((rel) => hud.upgrades.includes(rel.id)).map((rel) => {
                   const cd = hud.relicCooldowns[rel.id] ?? 0;
@@ -2421,7 +2532,9 @@ export const GameHud: React.FC<GameHudProps> = ({
                         ? 'border-orange-400/60 bg-orange-600/90 hover:bg-orange-500'
                         : hud.activeWeapon === 'pickaxe'
                           ? 'border-slate-300/60 bg-slate-600/90 hover:bg-slate-500'
-                          : 'border-rose-400/50 bg-rose-600/85 hover:bg-rose-500'
+                          : hud.activeWeapon === 'rake'
+                            ? 'border-lime-400/60 bg-emerald-600/90 hover:bg-emerald-500'
+                            : 'border-rose-400/50 bg-rose-600/85 hover:bg-rose-500'
                   }`}
                 >
                   {hud.activeWeapon === 'builder' ? (
@@ -2438,6 +2551,11 @@ export const GameHud: React.FC<GameHudProps> = ({
                     <>
                       <Pickaxe className="h-3 w-3" />
                       <span>{s.actionMine}</span>
+                    </>
+                  ) : hud.activeWeapon === 'rake' ? (
+                    <>
+                      <Sprout className="h-3 w-3" />
+                      <span>{s.actionRake}</span>
                     </>
                   ) : (
                     <>
@@ -2513,9 +2631,12 @@ export const GameHud: React.FC<GameHudProps> = ({
                 hud.nearSpawnThrone ||
                 (hud.nearToolStand && hud.gameMode !== 'survival') ||
                 (hud.nearCampfire && hud.resources.raw_meat > 0) ||
+                hud.nearHorse ||
                 Boolean(hud.nearResourceLabel)
               }
               nearShop={hud.nearShop}
+              mounted={hud.mounted}
+              nearHorse={hud.nearHorse}
               selectedBuildLabel={
                 BUILD_PIECES.find((p) => p.id === hud.selectedBuildPiece)?.shortName
               }
@@ -2526,6 +2647,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               onActivateRelic={onActivateRelic}
               onJump={onJump}
               onInteract={onInteract}
+              onToggleMount={onToggleMount}
               onSelectWeapon={onSelectWeapon}
               onUseConsumable={onUseConsumable}
               onCycleCameraView={onCycleCameraView}

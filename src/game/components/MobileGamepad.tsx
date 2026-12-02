@@ -13,6 +13,7 @@ import {
   Trash2,
   Camera,
   ChevronUp,
+  Sprout,
 } from 'lucide-react';
 import {
   CameraViewMode,
@@ -41,6 +42,8 @@ interface MobileGamepadProps {
   relicCooldowns: Record<RelicId, number>;
   canInteract: boolean;
   nearShop: boolean;
+  mounted?: boolean;
+  nearHorse?: boolean;
   selectedBuildLabel?: string;
   buildFloorLevel?: number;
   onTouchMove: (x: number, z: number, sprint?: boolean) => void;
@@ -49,6 +52,7 @@ interface MobileGamepadProps {
   onActivateRelic: (id: RelicId) => void;
   onJump: () => void;
   onInteract: () => void;
+  onToggleMount?: () => void;
   onSelectWeapon: (id: WeaponId) => void;
   onUseConsumable: (id: ConsumableId) => void;
   onCycleCameraView: () => void;
@@ -84,6 +88,8 @@ const MobileGamepadInner: React.FC<MobileGamepadProps> = ({
   relicCooldowns,
   canInteract,
   nearShop,
+  mounted = false,
+  nearHorse = false,
   selectedBuildLabel,
   buildFloorLevel = 0,
   onTouchMove,
@@ -92,6 +98,7 @@ const MobileGamepadInner: React.FC<MobileGamepadProps> = ({
   onActivateRelic,
   onJump,
   onInteract,
+  onToggleMount,
   onSelectWeapon,
   onUseConsumable,
   onCycleCameraView,
@@ -327,6 +334,28 @@ const MobileGamepadInner: React.FC<MobileGamepadProps> = ({
 
         {/* Upper row: Camera 7 view toggle, quick potion + drawer, weapon switcher, interact/shop */}
         <div className="flex items-center gap-1 sm:gap-1.5">
+          {onToggleMount && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onToggleMount();
+              }}
+              title={mounted ? 'Злізти з коня' : 'Прикликати / сісти на коня'}
+              className={`flex h-7 sm:h-10 items-center gap-0.5 sm:gap-1 rounded-full border px-1.5 sm:px-2.5 text-[9px] sm:text-[10px] font-bold shadow-sm active:scale-95 ${
+                mounted
+                  ? 'border-amber-400 bg-amber-500 text-slate-950'
+                  : nearHorse
+                    ? 'border-amber-400/75 bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                    : 'border-slate-300/80 bg-white/90 text-slate-800 dark:border-white/20 dark:bg-slate-950/85 dark:text-amber-200'
+              }`}
+            >
+              <span>{mounted ? 'Злізти' : 'Кінь'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
@@ -467,7 +496,9 @@ const MobileGamepadInner: React.FC<MobileGamepadProps> = ({
                   ? 'border-orange-300/80 bg-orange-600/90 active:bg-orange-500'
                   : activeWeapon === 'pickaxe'
                     ? 'border-slate-300/80 bg-slate-600/90 active:bg-slate-500'
-                    : 'border-rose-300/80 bg-rose-600/90 active:bg-rose-500'
+                    : activeWeapon === 'rake'
+                      ? 'border-lime-300/80 bg-emerald-600/90 active:bg-emerald-500'
+                      : 'border-rose-300/80 bg-rose-600/90 active:bg-rose-500'
             }`}
           >
             {activeWeapon === 'builder' ? (
@@ -484,6 +515,11 @@ const MobileGamepadInner: React.FC<MobileGamepadProps> = ({
               <>
                 <Pickaxe className="h-3.5 w-3.5 sm:h-5 sm:w-5" />
                 <span className="text-[7px] sm:text-[10px]">{s.actionMine}</span>
+              </>
+            ) : activeWeapon === 'rake' ? (
+              <>
+                <Sprout className="h-3.5 w-3.5 sm:h-5 sm:w-5" />
+                <span className="text-[7px] sm:text-[10px]">{s.actionRake}</span>
               </>
             ) : (
               <>
@@ -526,6 +562,8 @@ export const MobileGamepad = React.memo(
     ) &&
     prev.canInteract === next.canInteract &&
     prev.nearShop === next.nearShop &&
+    prev.mounted === next.mounted &&
+    prev.nearHorse === next.nearHorse &&
     prev.selectedBuildLabel === next.selectedBuildLabel &&
     prev.buildFloorLevel === next.buildFloorLevel,
 );

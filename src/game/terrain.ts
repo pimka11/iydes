@@ -569,45 +569,45 @@ export function fromCaveLocal(lx: number, lz: number, site: CaveSite): { x: numb
   };
 }
 
-export const CAVE_MOUTH_Z = 9.0;
-export const CAVE_PORTAL_Z = 4.5;
-export const CAVE_CHAMBER_Z = -34.0;
-export const CAVE_END_Z = -48.0;
+export const CAVE_MOUTH_Z = 12.0;
+export const CAVE_PORTAL_Z = 6.5;
+export const CAVE_CHAMBER_Z = -54.0;
+export const CAVE_END_Z = -76.0;
 
 export function cavePathCenterX(lz: number): number {
-  if (lz >= 2.0) return 0;
-  const d = 2.0 - lz;
-  const blend = Math.min(1, d / 7.5);
+  if (lz >= 3.0) return 0;
+  const d = 3.0 - lz;
+  const blend = Math.min(1, d / 9.0);
   const smooth = blend * blend * (3 - 2 * blend);
-  return smooth * (Math.sin(d * 0.145) * 7.8 + Math.sin(d * 0.055) * 2.8);
+  return smooth * (Math.sin(d * 0.11) * 10.5 + Math.sin(d * 0.042) * 3.8);
 }
 
 export function caveHalfWidthAt(lz: number): number {
-  if (lz >= -28.0) return 3.6;
-  if (lz <= -36.0) {
-    if (lz < -44.0) {
-      const bt = Math.max(0, (lz - CAVE_END_Z) / (-44.0 - CAVE_END_Z));
-      return 3.5 + bt * 3.5;
+  if (lz >= -42.0) return 5.4;
+  if (lz <= -54.0) {
+    if (lz < -68.0) {
+      const bt = Math.max(0, (lz - CAVE_END_Z) / (-68.0 - CAVE_END_Z));
+      return 5.5 + bt * 6.0;
     }
-    return 7.0;
+    return 11.5;
   }
-  const t = (-28.0 - lz) / 8.0;
-  return 3.6 + t * t * (3 - 2 * t) * 3.4;
+  const t = (-42.0 - lz) / 12.0;
+  return 5.4 + t * t * (3 - 2 * t) * 6.1;
 }
 
 export function caveCeilingClearanceAt(lz: number): number {
-  if (lz >= 1.5) return 5.8;
-  if (lz >= -28.0) return 4.9;
-  const t = Math.min(1, (-28.0 - lz) / 8.0);
-  return 4.9 + t * t * (3 - 2 * t) * 2.1;
+  if (lz >= 2.5) return 7.6;
+  if (lz >= -42.0) return 6.8;
+  const t = Math.min(1, (-42.0 - lz) / 12.0);
+  return 6.8 + t * t * (3 - 2 * t) * 4.4;
 }
 
 export function caveFloorYAt(site: CaveSite, lz: number): number {
   const entryY = 2.35;
-  const deepY = site.floorY - 10.2;
+  const deepY = site.floorY - 14.5;
   if (lz >= CAVE_MOUTH_Z) return entryY;
-  if (lz <= -34.0) return deepY;
-  const u = (CAVE_MOUTH_Z - lz) / (CAVE_MOUTH_Z - -34.0);
+  if (lz <= CAVE_CHAMBER_Z) return deepY;
+  const u = (CAVE_MOUTH_Z - lz) / (CAVE_MOUTH_Z - CAVE_CHAMBER_Z);
   const terrace = Math.sin(u * Math.PI * 2) * 0.045;
   const rampU = Math.max(0, Math.min(1, u + terrace));
   return entryY + rampU * (deepY - entryY);
@@ -630,15 +630,16 @@ export function mountainRockFactorAt(x: number, z: number): number {
     const site = CAVE_SITES[i];
     const dx = x - site.x;
     const dz = z - site.z;
-    if (Math.abs(dx) >= 48 || Math.abs(dz) >= 48) continue;
+    if (Math.abs(dx) >= 84 || Math.abs(dz) >= 84) continue;
     const trig = CAVE_TRIG[i];
     const lx = dx * trig.cos - dz * trig.sin;
     const lz = dx * trig.sin + dz * trig.cos;
-    if (Math.abs(lx) < 5.6 && lz > 5.0) continue;
-    const pz = (lz + 14.0) * 0.86;
-    const dSq = lx * lx + pz * pz;
-    if (dSq < 1296) {
-      const f = Math.pow(1 - Math.sqrt(dSq) / 36, 1.25);
+    if (Math.abs(lx) < 8.2 && lz > CAVE_PORTAL_Z + 0.5) continue;
+    const px = lx * 0.68;
+    const pz = (lz + 22.0) * 0.64;
+    const dSq = px * px + pz * pz;
+    if (dSq < 2116) {
+      const f = Math.pow(1 - Math.sqrt(dSq) / 46, 1.25);
       if (f > best) best = f;
     }
   }
@@ -869,44 +870,44 @@ export function groundHeightAt(x: number, z: number): number {
     const site = CAVE_SITES[i];
     const dx = x - site.x;
     const dz = z - site.z;
-    if (Math.abs(dx) >= 50 || Math.abs(dz) >= 50) continue;
+    if (Math.abs(dx) >= 86 || Math.abs(dz) >= 86) continue;
     const dSq = dx * dx + dz * dz;
-    if (dSq >= 2500) continue;
+    if (dSq >= 7396) continue;
 
     const trig = CAVE_TRIG[i];
     const lx = dx * trig.cos - dz * trig.sin;
     const lz = dx * trig.sin + dz * trig.cos;
     const absX = Math.abs(lx);
 
-    if (lz > 4.0 && dSq < 529) {
+    if (lz > 5.5 && dSq < 784) {
       const d = Math.sqrt(dSq);
-      const ft = Math.max(0, 1 - Math.max(0, d - 13) / 10);
+      const ft = Math.max(0, 1 - Math.max(0, d - 16) / 12);
       const frontFlat = ft * ft * (3 - 2 * ft);
       if (frontFlat > 0) {
         h = h * (1 - frontFlat * 0.72) + 2.35 * (frontFlat * 0.72);
       }
     }
 
-    const px = lx * 0.88;
-    const pz = (lz + 14.0) * 0.82;
+    const px = lx * 0.68;
+    const pz = (lz + 22.0) * 0.62;
     const peakDistSq = px * px + pz * pz;
-    if (peakDistSq < 1369) {
+    if (peakDistSq < 2209) {
       const peakDist = Math.sqrt(peakDistSq);
-      const t = 1 - peakDist / 37;
+      const t = 1 - peakDist / 47;
       const smooth = t * t * (3 - 2 * t);
       const ang = Math.atan2(pz, lx);
-      const crag = 1.0 + 0.16 * Math.sin(ang * 4) + 0.08 * Math.cos(peakDist * 0.42);
-      const mouthClearX = absX < 8.5 ? Math.max(0, Math.min(1, (absX - 4.4) / 4.1)) : 1.0;
-      const mouthClearZ = lz > 2.5 ? Math.max(0, Math.min(1, (8.2 - lz) / 5.7)) : 1.0;
+      const crag = 1.0 + 0.16 * Math.sin(ang * 4) + 0.08 * Math.cos(peakDist * 0.36);
+      const mouthClearX = absX < 11.4 ? Math.max(0, Math.min(1, (absX - 6.0) / 5.4)) : 1.0;
+      const mouthClearZ = lz > 4.0 ? Math.max(0, Math.min(1, (11.5 - lz) / 7.5)) : 1.0;
       const hillMask = Math.max(mouthClearX, 1.0 - (1.0 - mouthClearZ) * (1.0 - mouthClearX));
-      h += smooth * site.peakHeight * crag * hillMask;
+      h += smooth * (site.peakHeight * 1.18) * crag * hillMask;
     }
 
-    // Carve ONLY the exterior approach trench in front of & right under the stone portal (mountain roof stays solid above lz < 3.0)
-    if (absX < 6.4 && lz >= 2.2 && lz < 14.0) {
-      const fx = Math.max(0, Math.min(1, (6.4 - absX) / 2.2));
-      const fzFront = Math.max(0, Math.min(1, (14.0 - lz) / 4.2));
-      const fzBack = Math.max(0, Math.min(1, (lz - 2.2) / 1.4));
+    // Carve ONLY the exterior approach trench in front of & right under the stone portal (mountain roof stays solid above lz < 4.2)
+    if (absX < 8.4 && lz >= 4.2 && lz < 17.5) {
+      const fx = Math.max(0, Math.min(1, (8.4 - absX) / 2.6));
+      const fzFront = Math.max(0, Math.min(1, (17.5 - lz) / 4.8));
+      const fzBack = Math.max(0, Math.min(1, (lz - 4.2) / 1.6));
       const carve = Math.min(fx, fzFront, fzBack);
       const smoothCarve = carve * carve * (3 - 2 * carve);
 
@@ -1082,7 +1083,7 @@ export function findInsideCave(x: number, z: number, currentY?: number): CaveSit
     const site = CAVE_SITES[i];
     const dx = x - site.x;
     const dz = z - site.z;
-    if (Math.abs(dx) > 64 || Math.abs(dz) > 64) continue;
+    if (Math.abs(dx) > 96 || Math.abs(dz) > 96) continue;
     const trig = CAVE_TRIG[i];
     const lx = dx * trig.cos - dz * trig.sin;
     const lz = dx * trig.sin + dz * trig.cos;
@@ -1151,17 +1152,17 @@ export function nearAnyCabin(x: number, z: number, margin: number): boolean {
 
 export function nearAnyCave(x: number, z: number, margin: number): boolean {
   const mSq = margin * margin;
-  const checkR = Math.max(margin, 24);
+  const checkR = Math.max(margin, 32);
   for (let i = 0; i < CAVE_SITES.length; i++) {
     const site = CAVE_SITES[i];
     const dx = x - site.x;
     const dz = z - site.z;
-    if (Math.abs(dx) >= Math.max(checkR, 60) || Math.abs(dz) >= Math.max(checkR, 60)) continue;
+    if (Math.abs(dx) >= Math.max(checkR, 92) || Math.abs(dz) >= Math.max(checkR, 92)) continue;
     if (dx * dx + dz * dz < mSq) return true;
     const trig = CAVE_TRIG[i];
     const lx = dx * trig.cos - dz * trig.sin;
     const lz = dx * trig.sin + dz * trig.cos;
-    if (lz > -18 && lz < 15.5 && Math.abs(lx - cavePathCenterX(lz)) < 8.0) return true;
+    if (lz > -30 && lz < 18.5 && Math.abs(lx - cavePathCenterX(lz)) < 11.5) return true;
   }
   return false;
 }
@@ -1209,8 +1210,8 @@ const CABIN_COUNTER_BOXES: readonly [number, number, number, number][] = [
 ];
 
 const CAVE_PORTAL_PILLARS: readonly [number, number, number, number][] = [
-  [-5.6, -3.55, 3.8, 6.2],
-  [3.55, 5.6, 3.8, 6.2],
+  [-7.8, -5.35, 5.6, 8.2],
+  [5.35, 7.8, 5.6, 8.2],
 ];
 
 let _pushX = 0;
@@ -1403,7 +1404,7 @@ export function resolveCaveCollision(
     const site = CAVE_SITES[i];
     const dx = outX - site.x;
     const dz = outZ - site.z;
-    if (Math.abs(dx) > 64 || Math.abs(dz) > 64) continue;
+    if (Math.abs(dx) > 96 || Math.abs(dz) > 96) continue;
 
     const trig = CAVE_TRIG[i];
     let lx = dx * trig.cos - dz * trig.sin;
@@ -1416,27 +1417,27 @@ export function resolveCaveCollision(
       continue;
     }
 
-    if (lz >= 3.6 && lz <= 6.2) {
+    if (lz >= 5.2 && lz <= 8.4) {
       pushOutOfBoxesInPlace(lx, lz, radius, CAVE_PORTAL_PILLARS);
       lx = _pushX;
       lz = _pushZ;
     }
 
-    if (lz < 4.5) {
+    if (lz < CAVE_PORTAL_Z) {
       const cx = cavePathCenterX(clampedZ);
       const hw = caveHalfWidthAt(clampedZ);
-      if (Math.abs(lx - cx) <= hw + 2.6) {
-        const minX = cx - hw + radius + 0.22;
-        const maxX = cx + hw - radius - 0.22;
+      if (Math.abs(lx - cx) <= hw + 3.2) {
+        const minX = cx - hw + radius + 0.24;
+        const maxX = cx + hw - radius - 0.24;
         if (lx < minX) lx = minX;
         else if (lx > maxX) lx = maxX;
-        const minZ = CAVE_END_Z + 0.8 + radius;
+        const minZ = CAVE_END_Z + 0.9 + radius;
         if (lz < minZ) lz = minZ;
       }
-    } else if (lz <= CAVE_MOUTH_Z + 0.2 && Math.abs(lx) <= 4.35 && Math.abs(lx) > 3.55 - radius) {
-      // Gentle wing-wall containment along the entrance trench
-      if (lx < 0 && lx > -4.35 && lx < -3.55 + radius) lx = -3.55 + radius;
-      else if (lx > 0 && lx < 4.35 && lx > 3.55 - radius) lx = 3.55 - radius;
+    } else if (lz <= CAVE_MOUTH_Z + 0.2 && Math.abs(lx) <= 6.4 && Math.abs(lx) > 5.35 - radius) {
+      // Gentle wing-wall containment along the wider entrance trench
+      if (lx < 0 && lx > -6.4 && lx < -5.35 + radius) lx = -5.35 + radius;
+      else if (lx > 0 && lx < 6.4 && lx > 5.35 - radius) lx = 5.35 - radius;
     }
 
     outX = site.x + lx * trig.cos + lz * trig.sin;

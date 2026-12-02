@@ -7,6 +7,7 @@ export type WeaponId =
   | 'bow'
   | 'axe'
   | 'pickaxe'
+  | 'rake'
   | 'builder'
   | 'katana'
   | 'greatsword'
@@ -126,6 +127,19 @@ export const WEAPONS: WeaponDef[] = [
     knockback: 7.0,
     accentHex: '#94a3b8',
     description: 'Видобуває камінь на галявинах і руду в печерах (клавіша P)',
+  },
+  {
+    id: 'rake',
+    key: 'G',
+    name: 'Дернові Граблі',
+    kind: 'tool',
+    category: 'tool',
+    damage: 14,
+    cooldown: 0.34,
+    range: 3.4,
+    knockback: 4.5,
+    accentHex: '#4ade80',
+    description: 'Прибирає витоптані тропи та відновлює зелений дерен (клавіша G)',
   },
   {
     id: 'builder',
@@ -1374,6 +1388,7 @@ export type UpgradeId =
   | 'weapon_bow'
   | 'tool_axe'
   | 'tool_pickaxe'
+  | 'tool_rake'
   | 'weapon_katana'
   | 'weapon_greatsword'
   | 'weapon_dagger'
@@ -1419,6 +1434,7 @@ export const WEAPON_UNLOCK_MAP: Record<WeaponId, UpgradeId> = {
   bow: 'weapon_bow',
   axe: 'tool_axe',
   pickaxe: 'tool_pickaxe',
+  rake: 'tool_rake',
   builder: 'builder_tool',
   katana: 'weapon_katana',
   greatsword: 'weapon_greatsword',
@@ -1590,6 +1606,15 @@ export const CRAFT_RECIPES: CraftRecipe[] = [
     requiresWorkbench: false,
     outputUpgrade: 'tool_pickaxe',
     cost: { wood: 2, stone: 2 },
+  },
+  {
+    id: 'craft_tool_rake',
+    name: 'Дернові Граблі (кл. G)',
+    category: 'upgrade',
+    description: 'Прибирає витоптані стежки та повертає свіжу траву на галявині',
+    requiresWorkbench: false,
+    outputUpgrade: 'tool_rake',
+    cost: { wood: 2, stone: 1 },
   },
   {
     id: 'craft_weapon_sword',
@@ -2785,6 +2810,7 @@ export interface GameHudState {
   season: SeasonId;
   weather: WeatherId;
   seasonRemainingSec: number;
+  isNight: boolean;
   zoneName: string;
   biomeId: string;
   insideCabin: boolean;
@@ -2802,6 +2828,8 @@ export interface GameHudState {
   nearResourceLabel: string | null;
   nearVillager: boolean;
   inWater: boolean;
+  mounted: boolean;
+  nearHorse: boolean;
   pointerLocked: boolean;
   autoFollowCam: boolean;
   dofEnabled: boolean;
@@ -2845,6 +2873,7 @@ export interface GameHudState {
   nearTreeHpRatio: number | null;
   nearMineTargetLabel: string | null;
   nearMineHpRatio: number | null;
+  nearTrailCount?: number;
   canBuildHere: boolean;
   builtCount: number;
   onlineConnected: boolean;

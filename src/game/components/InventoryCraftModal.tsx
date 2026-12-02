@@ -14,6 +14,7 @@ import {
   Search,
   Shield,
   Sparkles,
+  Sprout,
   Store,
   Sword,
   Target,
@@ -84,6 +85,7 @@ const GAME_MODE_META: Record<GameMode, { label: string; tone: string }> = {
 function getWeaponIcon(id: WeaponId): React.ReactNode {
   if (id === 'axe') return <Axe className="h-4 w-4" />;
   if (id === 'pickaxe') return <Pickaxe className="h-4 w-4" />;
+  if (id === 'rake') return <Sprout className="h-4 w-4" />;
   if (id === 'builder') return <Wrench className="h-4 w-4" />;
   const def = WEAPONS.find((w) => w.id === id);
   if (def?.category === 'heavy') return <Hammer className="h-4 w-4" />;

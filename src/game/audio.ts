@@ -267,11 +267,21 @@ class SoundEngine {
     } else if (id === 'pickaxe') {
       this.playTone(720, 1080, 0.09, 'triangle', 0.085);
       this.playFilteredNoise(0.08, 'highpass', 1500, 2400, 1.4, 0.055);
+    } else if (id === 'rake') {
+      this.playFilteredNoise(0.11, 'bandpass', 1400, 900, 1.3, 0.075);
+      this.playTone(440, 620, 0.09, 'sine', 0.065);
     } else if (id === 'builder') {
       this.playTone(392, 523, 0.09, 'triangle', 0.085);
     } else {
       this.playTone(310, 465, 0.1, 'triangle', 0.08);
     }
+  }
+
+  // Brushing away trampled dirt & restoring grass turf
+  public playRakeSweep() {
+    this.playFilteredNoise(0.16, 'bandpass', 1800, 620, 1.1, 0.14);
+    this.playTone(320, 480, 0.11, 'sine', 0.08, 0.02);
+    this.playFilteredNoise(0.12, 'lowpass', 720, 260, 0.9, 0.09, 0.03);
   }
 
   // Axe chopping timber impact

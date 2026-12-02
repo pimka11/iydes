@@ -63,6 +63,9 @@ export interface UiStrings {
   weather: Record<WeatherId, Record<SeasonId, string>>;
   minShort: string;
   secShort: string;
+  dayLabel: string;
+  nightLabel: string;
+  toggleDayNightTitle: string;
 
   // HUD Top & Hero
   menu: string;
@@ -105,6 +108,8 @@ export interface UiStrings {
   actionBuild: string;
   actionChop: string;
   actionMine: string;
+  actionRake: string;
+  clearTrailPrompt: string;
   sprintBadge: string;
   autoFloor: string;
   floorShort: string;
@@ -153,6 +158,12 @@ export interface UiStrings {
   dungeonPrefix: string;
   entrancePrefix: string;
   story2FBadge: string;
+
+  // World Map Modal
+  worldMapTitle: string;
+  mapCenterPlayer: string;
+  mapValleyView: string;
+  mapFullWorld: string;
 }
 
 const UK: UiStrings = {
@@ -212,6 +223,9 @@ const UK: UiStrings = {
   },
   minShort: 'хв',
   secShort: 'с',
+  dayLabel: 'День',
+  nightLabel: 'Ніч',
+  toggleDayNightTitle: 'Перемкнути День / Ніч [T]',
 
   menu: 'Меню',
   help: 'Довідка',
@@ -252,6 +266,8 @@ const UK: UiStrings = {
   actionBuild: 'Збуд',
   actionChop: 'Зруб',
   actionMine: 'Коп',
+  actionRake: 'Стежки',
+  clearTrailPrompt: 'Прибрати стежку',
   sprintBadge: 'БІГ',
   autoFloor: 'Авто',
   floorShort: 'п',
@@ -297,6 +313,11 @@ const UK: UiStrings = {
   dungeonPrefix: 'Підземелля',
   entrancePrefix: 'Вхід',
   story2FBadge: '2-й поверх',
+
+  worldMapTitle: 'Карта Континенту',
+  mapCenterPlayer: 'До мене',
+  mapValleyView: 'Долина',
+  mapFullWorld: 'Весь світ',
 };
 
 const EN: UiStrings = {
@@ -356,6 +377,9 @@ const EN: UiStrings = {
   },
   minShort: 'm',
   secShort: 's',
+  dayLabel: 'Day',
+  nightLabel: 'Night',
+  toggleDayNightTitle: 'Switch Day / Night [T]',
 
   menu: 'Menu',
   help: 'Help',
@@ -396,6 +420,8 @@ const EN: UiStrings = {
   actionBuild: 'Build',
   actionChop: 'Chop',
   actionMine: 'Mine',
+  actionRake: 'Clear',
+  clearTrailPrompt: 'Clear trail',
   sprintBadge: 'RUN',
   autoFloor: 'Auto',
   floorShort: 'F',
@@ -441,6 +467,11 @@ const EN: UiStrings = {
   dungeonPrefix: 'Dungeon',
   entrancePrefix: 'Entrance',
   story2FBadge: '2nd Floor',
+
+  worldMapTitle: 'Continent Map',
+  mapCenterPlayer: 'Center',
+  mapValleyView: 'Valley',
+  mapFullWorld: 'Full World',
 };
 
 const ES: UiStrings = {
@@ -500,6 +531,9 @@ const ES: UiStrings = {
   },
   minShort: 'm',
   secShort: 's',
+  dayLabel: 'Día',
+  nightLabel: 'Noche',
+  toggleDayNightTitle: 'Cambiar Día / Noche [T]',
 
   menu: 'Menú',
   help: 'Ayuda',
@@ -540,6 +574,8 @@ const ES: UiStrings = {
   actionBuild: 'Constr.',
   actionChop: 'Talar',
   actionMine: 'Minar',
+  actionRake: 'Limpiar',
+  clearTrailPrompt: 'Limpiar sendero',
   sprintBadge: 'CORRER',
   autoFloor: 'Auto',
   floorShort: 'P',
@@ -585,6 +621,11 @@ const ES: UiStrings = {
   dungeonPrefix: 'Mazmorra',
   entrancePrefix: 'Entrada',
   story2FBadge: '2.ª Planta',
+
+  worldMapTitle: 'Mapa del Mundo',
+  mapCenterPlayer: 'Centrar',
+  mapValleyView: 'Valle',
+  mapFullWorld: 'Todo el mapa',
 };
 
 const PL: UiStrings = {
@@ -644,6 +685,9 @@ const PL: UiStrings = {
   },
   minShort: 'min',
   secShort: 's',
+  dayLabel: 'Dzień',
+  nightLabel: 'Noc',
+  toggleDayNightTitle: 'Przełącz Dzień / Noc [T]',
 
   menu: 'Menu',
   help: 'Pomoc',
@@ -684,6 +728,8 @@ const PL: UiStrings = {
   actionBuild: 'Buduj',
   actionChop: 'Rąb',
   actionMine: 'Kop',
+  actionRake: 'Grabie',
+  clearTrailPrompt: 'Usuń ścieżkę',
   sprintBadge: 'BIEG',
   autoFloor: 'Auto',
   floorShort: 'p',
@@ -729,6 +775,11 @@ const PL: UiStrings = {
   dungeonPrefix: 'Lochy',
   entrancePrefix: 'Wejście',
   story2FBadge: '2. piętro',
+
+  worldMapTitle: 'Mapa Kontynentu',
+  mapCenterPlayer: 'Do mnie',
+  mapValleyView: 'Dolina',
+  mapFullWorld: 'Cały świat',
 };
 
 const RU: UiStrings = {
@@ -788,6 +839,9 @@ const RU: UiStrings = {
   },
   minShort: 'мин',
   secShort: 'с',
+  dayLabel: 'День',
+  nightLabel: 'Ночь',
+  toggleDayNightTitle: 'Переключить День / Ночь [T]',
 
   menu: 'Меню',
   help: 'Справка',
@@ -828,6 +882,8 @@ const RU: UiStrings = {
   actionBuild: 'Строить',
   actionChop: 'Рубить',
   actionMine: 'Копать',
+  actionRake: 'Убрать',
+  clearTrailPrompt: 'Убрать тропу',
   sprintBadge: 'БЕГ',
   autoFloor: 'Авто',
   floorShort: 'э',
@@ -873,6 +929,11 @@ const RU: UiStrings = {
   dungeonPrefix: 'Подземелье',
   entrancePrefix: 'Вход',
   story2FBadge: '2-й этаж',
+
+  worldMapTitle: 'Карта Континента',
+  mapCenterPlayer: 'Ко мне',
+  mapValleyView: 'Долина',
+  mapFullWorld: 'Весь мир',
 };
 
 const DICTIONARIES: Record<LanguageCode, UiStrings> = { uk: UK, en: EN, es: ES, pl: PL, ru: RU };
